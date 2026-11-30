@@ -31,6 +31,33 @@ ApplicationWindow {
             return 3
         return 0
     }
+    property string chosenTable: ""
+    property int sortColumn: -1
+    property bool sortAscending: true
+    property int pickedRow: -1
+    // A binding, so a new result or a header click rebuilds the view.
+    readonly property var shownRows: {
+        const source = backend.rows
+        const column = sortColumn
+        const ascending = sortAscending
+        if (!source || column < 0)
+            return source
+        const copy = []
+        for (let r = 0; r < source.length; ++r)
+            copy.push(source[r])
+        const dir = ascending ? 1 : -1
+        copy.sort(function (a, b) {
+            const av = a && a[column] !== undefined ? String(a[column]) : ""
+            const bv = b && b[column] !== undefined ? String(b[column]) : ""
+            const an = Number(av)
+            const bn = Number(bv)
+            if (av !== "" && bv !== "" && String(an) === av && String(bn) === bv)
+                return (an - bn) * dir
+            return av.localeCompare(bv) * dir
+        })
+        return copy
+    }
+
     readonly property color statusInk: {
         const status = backend.selectedStatus
         if (status === "ready")
@@ -43,6 +70,40 @@ ApplicationWindow {
     function runQuery() {
         if (!backend.running)
             backend.run(queryField.text)
+    }
+
+    function columnWidth(index) {
+        let longest = String(backend.columns[index] || "").length
+        const rows = shownRows
+        const count = rows ? Math.min(rows.length, 40) : 0
+        for (let r = 0; r < count; ++r) {
+            const cell = rows[r] && rows[r][index] !== undefined ? String(rows[r][index]) : ""
+            if (cell.length > longest)
+                longest = cell.length
+        }
+        return Math.min(320, Math.max(96, longest * 8 + 28))
+    }
+
+    function openTable(index) {
+        if (index < 0 || index >= backend.tables.length)
+            return
+        tables.currentIndex = index
+        chosenTable = backend.tables[index]
+        pickedRow = -1
+        sortColumn = -1
+        queryField.text = backend.previewQuery(chosenTable)
+        queryField.cursorPosition = queryField.length
+        runQuery()
+    }
+
+    function toggleSort(index) {
+        pickedRow = -1
+        if (sortColumn === index)
+            sortAscending = !sortAscending
+        else {
+            sortColumn = index
+            sortAscending = true
+        }
     }
 
     function colorOf(key, fallback) {
@@ -77,6 +138,8 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+R"; onActivated: backend.refresh() }
     Shortcut { sequence: "Ctrl+Up"; enabled: !help.opened; onActivated: backend.selected = Math.max(0, backend.selected - 1) }
     Shortcut { sequence: "Ctrl+Down"; enabled: !help.opened; onActivated: backend.selected = Math.min(backend.count() - 1, backend.selected + 1) }
+    Shortcut { sequence: "Ctrl+Shift+Up"; enabled: !help.opened; onActivated: win.openTable(Math.max(0, tables.currentIndex - 1)) }
+    Shortcut { sequence: "Ctrl+Shift+Down"; enabled: !help.opened; onActivated: win.openTable(tables.currentIndex < 0 ? 0 : Math.min(backend.tables.length - 1, tables.currentIndex + 1)) }
     Shortcut { sequence: "F1"; onActivated: help.opened ? help.close() : help.open() }
     Shortcut { sequence: "Ctrl+?"; onActivated: help.opened ? help.close() : help.open() }
     Shortcut { sequence: "Ctrl+Q"; onActivated: Qt.quit() }
@@ -284,7 +347,15 @@ ApplicationWindow {
                             width: ListView.view.width
                             height: Math.max(28, win.body + 12)
                             radius: Math.min(4, theme.radius)
-                            color: tableMouse.containsMouse ? win.colorOf("selection", "transparent") : "transparent"
+                            color: "transparent"
+                            Rectangle {
+                                anchors.fill: parent
+                                radius: Math.min(4, theme.radius)
+                                color: modelData === win.chosenTable ? theme.accent
+                                     : tableMouse.containsMouse ? win.colorOf("selection", "transparent")
+                                     : "transparent"
+                                opacity: modelData === win.chosenTable ? 0.22 : 1
+                            }
                             Label {
                                 anchors.fill: parent
                                 anchors.leftMargin: 10
@@ -292,19 +363,17 @@ ApplicationWindow {
                                 text: modelData
                                 font.family: "monospace"
                                 font.pixelSize: win.body
+                                font.bold: modelData === win.chosenTable
                                 elide: Text.ElideRight
                                 verticalAlignment: Text.AlignVCenter
                                 horizontalAlignment: Text.AlignLeft
+                                color: theme.foreground
                             }
                             MouseArea {
                                 id: tableMouse
                                 anchors.fill: parent
                                 hoverEnabled: true
-                                onClicked: {
-                                    queryField.text = backend.previewQuery(modelData)
-                                    queryField.cursorPosition = queryField.length
-                                    win.runQuery()
-                                }
+                                onClicked: win.openTable(index)
                             }
                         }
                     }
@@ -517,9 +586,11 @@ ApplicationWindow {
                                     anchors.leftMargin: 12
                                     anchors.rightMargin: 12
                                     Label {
-                                        text: qsTr("Result")
+                                        text: win.chosenTable !== "" ? win.chosenTable : qsTr("Result")
                                         font.bold: true
+                                        font.family: win.chosenTable !== "" ? "monospace" : "sans-serif"
                                         font.pixelSize: win.body
+                                        elide: Text.ElideRight
                                         Layout.fillWidth: true
                                     }
                                     Label {
@@ -534,58 +605,95 @@ ApplicationWindow {
                                 anchors.left: parent.left
                                 anchors.right: parent.right
                                 anchors.top: resultHeader.bottom
-                                height: win.body + 12
+                                height: win.body + 14
                                 spacing: 0
                                 Repeater {
                                     model: backend.columns
-                                    Label {
+                                    Item {
                                         required property string modelData
-                                        width: 168
+                                        required property int index
+                                        width: win.columnWidth(index)
                                         height: columnNames.height
-                                        leftPadding: 10
-                                        text: modelData
-                                        font.bold: true
-                                        font.family: "monospace"
-                                        font.pixelSize: Math.max(11, win.body - 1)
-                                        color: win.colorOf("muted", theme.foreground)
-                                        elide: Text.ElideRight
-                                        verticalAlignment: Text.AlignVCenter
+                                        Label {
+                                            anchors.fill: parent
+                                            anchors.leftMargin: 10
+                                            anchors.rightMargin: 16
+                                            text: modelData + (win.sortColumn === index ? (win.sortAscending ? " ↑" : " ↓") : "")
+                                            font.bold: true
+                                            font.family: "monospace"
+                                            font.pixelSize: Math.max(11, win.body - 1)
+                                            color: win.sortColumn === index ? theme.accent : win.colorOf("muted", theme.foreground)
+                                            elide: Text.ElideRight
+                                            verticalAlignment: Text.AlignVCenter
+                                        }
+                                        Rectangle {
+                                            width: 1
+                                            height: parent.height
+                                            anchors.right: parent.right
+                                            color: win.colorOf("selection", theme.foreground)
+                                            visible: index < backend.columns.length - 1
+                                        }
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: win.toggleSort(index)
+                                        }
                                     }
                                 }
                             }
                             ListView {
+                                id: resultList
                                 objectName: "result"
                                 anchors.left: parent.left
                                 anchors.right: parent.right
                                 anchors.top: columnNames.bottom
-                                anchors.bottom: parent.bottom
+                                anchors.bottom: inspector.visible ? inspector.top : parent.bottom
                                 clip: true
-                                model: backend.rows
+                                model: win.shownRows
                                 delegate: Rectangle {
                                     required property var modelData
                                     required property int index
                                     width: ListView.view.width
                                     height: Math.max(30, win.body + 14)
-                                    color: rowMouse.containsMouse ? win.colorOf("selection", "transparent")
+                                    color: index === win.pickedRow ? "transparent"
+                                         : rowMouse.containsMouse ? win.colorOf("selection", "transparent")
                                          : index % 2 === 0 ? "transparent"
                                          : win.colorOf("lighter_background", "transparent")
+                                    Rectangle {
+                                        anchors.fill: parent
+                                        visible: index === win.pickedRow
+                                        color: theme.accent
+                                        opacity: 0.18
+                                    }
                                     Row {
                                         anchors.fill: parent
                                         spacing: 0
                                         Repeater {
                                             model: modelData
-                                            Label {
+                                            Item {
                                                 required property int index
                                                 required property var modelData
-                                                objectName: index === 0 ? "cell" : ""
-                                                width: 168
+                                                width: win.columnWidth(index)
                                                 height: parent.height
-                                                leftPadding: 10
-                                                text: modelData
-                                                font.family: "monospace"
-                                                font.pixelSize: win.body
-                                                elide: Text.ElideRight
-                                                verticalAlignment: Text.AlignVCenter
+                                                Label {
+                                                    objectName: index === 0 ? "cell" : ""
+                                                    anchors.fill: parent
+                                                    anchors.leftMargin: 10
+                                                    anchors.rightMargin: 16
+                                                    text: modelData
+                                                    font.family: "monospace"
+                                                    font.pixelSize: win.body
+                                                    color: theme.foreground
+                                                    elide: Text.ElideRight
+                                                    verticalAlignment: Text.AlignVCenter
+                                                }
+                                                Rectangle {
+                                                    width: 1
+                                                    height: parent.height
+                                                    anchors.right: parent.right
+                                                    color: win.colorOf("selection", theme.foreground)
+                                                    visible: index < backend.columns.length - 1
+                                                }
                                             }
                                         }
                                     }
@@ -593,6 +701,57 @@ ApplicationWindow {
                                         id: rowMouse
                                         anchors.fill: parent
                                         hoverEnabled: true
+                                        onClicked: win.pickedRow = win.pickedRow === index ? -1 : index
+                                    }
+                                }
+                            }
+                            Rectangle {
+                                id: inspector
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.bottom: parent.bottom
+                                visible: win.pickedRow >= 0 && win.pickedRow < win.shownRows.length
+                                height: visible ? Math.min(220, columnView.implicitHeight + 36) : 0
+                                color: win.colorOf("lighter_background", theme.background)
+                                border.color: win.colorOf("selection", theme.foreground)
+                                border.width: visible ? 1 : 0
+                                Column {
+                                    id: columnView
+                                    anchors.left: parent.left
+                                    anchors.right: parent.right
+                                    anchors.top: parent.top
+                                    anchors.margins: 12
+                                    spacing: 6
+                                    Label {
+                                        text: qsTr("Row %1").arg(win.pickedRow + 1)
+                                        font.bold: true
+                                        font.pixelSize: win.body
+                                        color: theme.accent
+                                    }
+                                    Repeater {
+                                        model: backend.columns
+                                        delegate: Row {
+                                            required property string modelData
+                                            required property int index
+                                            width: columnView.width
+                                            spacing: 12
+                                            Label {
+                                                width: Math.min(140, parent.width * 0.32)
+                                                text: modelData
+                                                font.family: "monospace"
+                                                font.pixelSize: Math.max(11, win.body - 1)
+                                                color: win.colorOf("muted", theme.foreground)
+                                                elide: Text.ElideRight
+                                            }
+                                            Label {
+                                                width: parent.width - 152
+                                                text: win.shownRows[win.pickedRow] ? win.shownRows[win.pickedRow][index] : ""
+                                                wrapMode: Text.Wrap
+                                                font.family: "monospace"
+                                                font.pixelSize: win.body
+                                                color: theme.foreground
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -707,6 +866,7 @@ ApplicationWindow {
                     { keys: "Ctrl+.", action: qsTr("Cancel the query") },
                     { keys: "Ctrl+R", action: qsTr("Refresh status") },
                     { keys: "Ctrl+Up / Ctrl+Down", action: qsTr("Previous or next database") },
+                    { keys: "Ctrl+Shift+Up / Down", action: qsTr("Previous or next table") },
                     { keys: "F1  Ctrl+?", action: qsTr("Show or hide the shortcuts") },
                     { keys: "Ctrl+Q", action: qsTr("Quit") },
                     { keys: "Ctrl+W", action: qsTr("Close") }
@@ -731,6 +891,15 @@ ApplicationWindow {
                     }
                 }
             }
+        }
+    }
+
+    Connections {
+        target: backend
+        function onSelectedChanged() { win.chosenTable = "" }
+        function onResultChanged() {
+            win.pickedRow = -1
+            win.sortColumn = -1
         }
     }
 

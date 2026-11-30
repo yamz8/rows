@@ -30,6 +30,8 @@
   "Not running. Start it from Install > Development > Docker DB.": "لا يعمل. ابدأه من تثبيت > التطوير > Docker DB.",
   "Port %1 is answering as %2, not %3.": "المنفذ %1 يجيب كـ %2 وليس %3.",
   "Previous or next database": "قاعدة البيانات السابقة أو التالية",
+  "Previous or next table": "الجدول السابق أو التالي",
+  "Row %1": "الصف %1",
   "Query": "استعلام",
   "Result": "النتيجة",
   "Quit": "إنهاء",

@@ -23,6 +23,8 @@
   "Not running. Start it from Install > Development > Docker DB.": "Not running. Start it from Install > Development > Docker DB.",
   "Port %1 is answering as %2, not %3.": "Port %1 is answering as %2, not %3.",
   "Previous or next database": "Previous or next database",
+  "Previous or next table": "Previous or next table",
+  "Row %1": "Row %1",
   "Query": "Query",
   "Result": "Result",
   "Quit": "Quit",
