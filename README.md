@@ -4,7 +4,7 @@ Query the databases Omarchy runs in Docker.
 
 ![Rows showing a query and its rows](screenshot.png)
 
-Rows is a query window for the six development databases from Install > Development > Docker DB: MySQL, PostgreSQL, Redis, MongoDB, MariaDB, and MSSQL. It talks to them on localhost through each engine's own client. It never opens the Docker socket, so starting and stopping a database stays with Docker DB and lazydocker.
+Rows is a query window for the six development databases from Install > Development > Docker DB: MySQL, PostgreSQL, Redis, MongoDB, MariaDB, and MSSQL. It talks to them on localhost through each engine's own client, and lists the tables, keys, or collections once a connection is ready. Pick one to query it. It never opens the Docker socket, so starting and stopping a database stays with Docker DB and lazydocker.
 
 A missing client is reported in the window, with the package that provides it:
 

@@ -37,6 +37,12 @@ class Backend : public QAbstractListModel {
     Q_PROPERTY(QString selectedStatus READ selectedStatus NOTIFY selectionInfoChanged)
     Q_PROPERTY(bool selectedReady READ selectedReady NOTIFY selectionInfoChanged)
     Q_PROPERTY(QString selectedExample READ selectedExample NOTIFY selectedChanged)
+    Q_PROPERTY(QString selectedShort READ selectedShort NOTIFY selectionInfoChanged)
+    Q_PROPERTY(int selectedPort READ selectedPort NOTIFY selectedChanged)
+    Q_PROPERTY(QString selectedUser READ selectedUser NOTIFY selectedChanged)
+    Q_PROPERTY(QString selectedKind READ selectedKind NOTIFY selectedChanged)
+    Q_PROPERTY(QStringList tables READ tables NOTIFY tablesChanged)
+    Q_PROPERTY(bool tablesLoaded READ tablesLoaded NOTIFY tablesChanged)
     Q_PROPERTY(QString draft READ draft CONSTANT)
     Q_PROPERTY(bool running READ running NOTIFY runningChanged)
     Q_PROPERTY(QString resultId READ resultId NOTIFY resultChanged)
@@ -77,7 +83,16 @@ public:
     QString selectedStatus() const;
     bool selectedReady() const;
     QString selectedExample() const;
+    QString selectedShort() const;
+    int selectedPort() const;
+    QString selectedUser() const;
+    QString selectedKind() const;
+    QStringList tables() const { return m_tables; }
+    bool tablesLoaded() const { return m_tablesLoaded; }
     QString draft() const { return m_draft; }
+
+    // A table or key from the side list, quoted for that engine. Not a binding.
+    Q_INVOKABLE QString previewQuery(const QString &name) const;
 
     bool running() const { return m_running; }
     QString resultId() const { return m_resultId; }
@@ -99,6 +114,7 @@ signals:
     void selectionInfoChanged();
     void runningChanged();
     void resultChanged();
+    void tablesChanged();
 
 private:
     enum class Availability { Checking, Missing, Down, Other, Ready };
@@ -138,6 +154,8 @@ private:
     void takeXml(const QString &text);
     void takeText(const QString &text);
     void showDemo();
+    void loadCatalog();
+    void finishCatalog(int generation, int code, QProcess::ExitStatus status);
     const Slot &current() const;
 
     QVector<Slot> m_slots;
@@ -151,6 +169,11 @@ private:
     bool m_running = false;
     bool m_queryOpen = false;
     QProcess *m_process = nullptr;
+    QProcess *m_catalog = nullptr;
+    int m_catalogGeneration = 0;
+    QStringList m_tables;
+    bool m_tablesLoaded = false;
+    QByteArray m_catalogOut;
     QTimer m_limit;
     QByteArray m_stdout;
     QByteArray m_stderr;

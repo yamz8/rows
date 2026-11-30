@@ -5,10 +5,10 @@ import QtQuick.Layouts
 
 ApplicationWindow {
     id: win
-    width: 1040
-    height: 720
-    minimumWidth: 800
-    minimumHeight: 520
+    width: 1100
+    height: 760
+    minimumWidth: 860
+    minimumHeight: 560
     visible: true
     title: "Rows"
     color: theme.background
@@ -20,7 +20,6 @@ ApplicationWindow {
 
     readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft
     readonly property int body: theme.textSize
-    // A query is typed, so bare keys stay with the field. Actions are Ctrl and a letter.
     readonly property int resultPage: {
         if (backend.resultId !== backend.selectedId)
             return 0
@@ -32,6 +31,14 @@ ApplicationWindow {
             return 3
         return 0
     }
+    readonly property color statusInk: {
+        const status = backend.selectedStatus
+        if (status === "ready")
+            return colorOf("green", theme.foreground)
+        if (status === "checking")
+            return colorOf("muted", theme.foreground)
+        return colorOf("red", theme.foreground)
+    }
 
     function runQuery() {
         if (!backend.running)
@@ -41,6 +48,22 @@ ApplicationWindow {
     function colorOf(key, fallback) {
         const value = theme.colors[key]
         return value === undefined ? fallback : value
+    }
+
+    function kindTitle() {
+        if (backend.selectedKind === "keys")
+            return qsTr("Keys")
+        if (backend.selectedKind === "collections")
+            return qsTr("Collections")
+        return qsTr("Tables")
+    }
+
+    function kindEmpty() {
+        if (backend.selectedKind === "keys")
+            return qsTr("No keys yet.")
+        if (backend.selectedKind === "collections")
+            return qsTr("No collections yet.")
+        return qsTr("No tables yet.")
     }
 
     // Coming back to the window is the event that a database may have started.
@@ -59,6 +82,38 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+Q"; onActivated: Qt.quit() }
     Shortcut { sequence: "Ctrl+W"; onActivated: Qt.quit() }
 
+    component Mark: Rectangle {
+        property string letter
+        property bool on: false
+        width: 32
+        height: 32
+        radius: 16
+        color: on ? theme.accent : win.colorOf("selection", theme.background)
+        Label {
+            anchors.centerIn: parent
+            text: letter
+            font.bold: true
+            font.pixelSize: Math.max(11, win.body - 1)
+            color: on ? theme.accentForeground : theme.foreground
+        }
+    }
+
+    component Chip: Rectangle {
+        property string label
+        property color ink: win.colorOf("muted", theme.foreground)
+        radius: Math.min(4, theme.radius)
+        color: win.colorOf("selection", theme.background)
+        implicitWidth: chipLabel.implicitWidth + 16
+        implicitHeight: win.body + 8
+        Label {
+            id: chipLabel
+            anchors.centerIn: parent
+            text: label
+            font.pixelSize: Math.max(11, win.body - 1)
+            color: ink
+        }
+    }
+
     Item {
         anchors.fill: parent
         LayoutMirroring.enabled: win.rightToLeft
@@ -69,7 +124,7 @@ ApplicationWindow {
             spacing: 0
 
             Rectangle {
-                Layout.preferredWidth: 280
+                Layout.preferredWidth: 276
                 Layout.fillHeight: true
                 color: win.colorOf("lighter_background", theme.background)
 
@@ -78,81 +133,196 @@ ApplicationWindow {
                     anchors.margins: 12
                     spacing: 8
 
-                    Label {
+                    RowLayout {
                         Layout.fillWidth: true
-                        text: qsTr("Databases")
-                        font.pixelSize: win.body
-                        font.bold: true
-                        elide: Text.ElideRight
-                        horizontalAlignment: Text.AlignLeft
+                        Label {
+                            text: qsTr("Databases")
+                            font.pixelSize: Math.max(11, win.body - 1)
+                            font.bold: true
+                            font.letterSpacing: 0.6
+                            color: win.colorOf("muted", theme.foreground)
+                            elide: Text.ElideRight
+                            Layout.fillWidth: true
+                            horizontalAlignment: Text.AlignLeft
+                        }
+                        Chip { label: backend.count() }
                     }
 
                     ListView {
                         id: list
                         objectName: "list"
                         Layout.fillWidth: true
-                        Layout.fillHeight: true
+                        Layout.preferredHeight: Math.min(backend.count() * 62, 392)
+                        Layout.maximumHeight: 392
                         clip: true
-                        spacing: 2
+                        spacing: 4
                         model: backend
                         currentIndex: backend.selected
+                        boundsBehavior: Flickable.StopAtBounds
                         delegate: Item {
                             required property int index
                             required property string engineId
                             required property string name
                             required property string shortStatus
                             required property string status
+                            required property int port
                             width: ListView.view.width
-                            height: Math.max(52, win.body * 3)
+                            height: 58
                             objectName: "engine-" + engineId
 
                             Rectangle {
                                 anchors.fill: parent
                                 radius: Math.min(4, theme.radius)
-                                color: ListView.isCurrentItem ? theme.accent : "transparent"
-                                opacity: ListView.isCurrentItem ? 0.35 : 1
+                                color: ListView.isCurrentItem ? theme.accent
+                                     : cardMouse.containsMouse ? win.colorOf("selection", "transparent")
+                                     : "transparent"
+                                opacity: ListView.isCurrentItem ? 0.2 : 1
                             }
-                            // The selection color can match the pane. A bar on the
-                            // start edge stays visible on every theme.
                             Rectangle {
-                                width: 4
-                                height: parent.height
+                                width: 3
+                                height: parent.height - 12
                                 anchors.left: parent.left
+                                anchors.verticalCenter: parent.verticalCenter
+                                radius: 1
                                 color: theme.accent
                                 visible: ListView.isCurrentItem
                             }
-                            Column {
+                            Row {
                                 anchors.fill: parent
-                                anchors.leftMargin: 16
-                                anchors.rightMargin: 12
-                                anchors.topMargin: 8
-                                spacing: 2
+                                anchors.leftMargin: 12
+                                anchors.rightMargin: 10
+                                anchors.topMargin: 10
+                                spacing: 10
                                 LayoutMirroring.enabled: win.rightToLeft
                                 LayoutMirroring.childrenInherit: true
-                                Label {
-                                    width: parent.width
-                                    text: name
-                                    font.pixelSize: win.body
-                                    font.bold: ListView.isCurrentItem
-                                    elide: Text.ElideRight
-                                    horizontalAlignment: Text.AlignLeft
+                                Mark {
+                                    letter: engineId === "postgres" ? "Pg" : engineId === "mysql" ? "My"
+                                         : engineId === "mariadb" ? "Ma" : engineId === "redis" ? "Rd"
+                                         : engineId === "mongodb" ? "Mo" : engineId === "mssql" ? "Ms"
+                                         : name.charAt(0)
+                                    on: ListView.isCurrentItem
+                                    anchors.verticalCenter: parent.verticalCenter
                                 }
-                                Label {
-                                    width: parent.width
-                                    text: shortStatus
-                                    font.pixelSize: Math.max(11, win.body - 2)
-                                    elide: Text.ElideRight
-                                    horizontalAlignment: Text.AlignLeft
-                                    color: status === "ready" ? win.colorOf("green", theme.foreground)
-                                           : status === "checking" ? win.colorOf("muted", theme.foreground)
-                                           : win.colorOf("red", theme.foreground)
+                                Column {
+                                    width: parent.width - 38
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    spacing: 2
+                                    Label {
+                                        width: parent.width
+                                        text: name
+                                        font.pixelSize: win.body
+                                        font.bold: ListView.isCurrentItem
+                                        elide: Text.ElideRight
+                                        horizontalAlignment: Text.AlignLeft
+                                    }
+                                    Row {
+                                        spacing: 6
+                                        LayoutMirroring.enabled: win.rightToLeft
+                                        Rectangle {
+                                            width: 8
+                                            height: 8
+                                            radius: 4
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            color: status === "ready" ? win.colorOf("green", theme.foreground)
+                                                 : status === "checking" ? win.colorOf("muted", theme.foreground)
+                                                 : win.colorOf("red", theme.foreground)
+                                        }
+                                        Label {
+                                            text: shortStatus
+                                            font.pixelSize: Math.max(11, win.body - 2)
+                                            color: win.colorOf("muted", theme.foreground)
+                                            horizontalAlignment: Text.AlignLeft
+                                        }
+                                        Label {
+                                            text: port
+                                            font.pixelSize: Math.max(11, win.body - 2)
+                                            font.family: "monospace"
+                                            color: win.colorOf("muted", theme.foreground)
+                                        }
+                                    }
                                 }
                             }
                             MouseArea {
+                                id: cardMouse
                                 anchors.fill: parent
+                                hoverEnabled: true
                                 onClicked: backend.selected = index
                             }
                         }
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 1
+                        color: win.colorOf("selection", theme.foreground)
+                        visible: backend.selectedReady
+                    }
+
+                    Label {
+                        visible: backend.selectedReady
+                        text: win.kindTitle()
+                        font.pixelSize: Math.max(11, win.body - 1)
+                        font.bold: true
+                        font.letterSpacing: 0.6
+                        color: win.colorOf("muted", theme.foreground)
+                        horizontalAlignment: Text.AlignLeft
+                    }
+
+                    ListView {
+                        id: tables
+                        objectName: "tables"
+                        visible: backend.selectedReady
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        clip: true
+                        spacing: 2
+                        model: backend.tables
+                        boundsBehavior: Flickable.StopAtBounds
+                        delegate: Rectangle {
+                            required property string modelData
+                            required property int index
+                            width: ListView.view.width
+                            height: Math.max(28, win.body + 12)
+                            radius: Math.min(4, theme.radius)
+                            color: tableMouse.containsMouse ? win.colorOf("selection", "transparent") : "transparent"
+                            Label {
+                                anchors.fill: parent
+                                anchors.leftMargin: 10
+                                anchors.rightMargin: 10
+                                text: modelData
+                                font.family: "monospace"
+                                font.pixelSize: win.body
+                                elide: Text.ElideRight
+                                verticalAlignment: Text.AlignVCenter
+                                horizontalAlignment: Text.AlignLeft
+                            }
+                            MouseArea {
+                                id: tableMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                onClicked: {
+                                    queryField.text = backend.previewQuery(modelData)
+                                    queryField.cursorPosition = queryField.length
+                                    win.runQuery()
+                                }
+                            }
+                        }
+                    }
+
+                    Label {
+                        visible: backend.selectedReady && backend.tablesLoaded && backend.tables.length === 0
+                        text: win.kindEmpty()
+                        wrapMode: Text.Wrap
+                        Layout.fillWidth: true
+                        font.pixelSize: win.body
+                        color: win.colorOf("muted", theme.foreground)
+                        horizontalAlignment: Text.AlignLeft
+                    }
+                    Label {
+                        visible: backend.selectedReady && !backend.tablesLoaded
+                        text: qsTr("Checking...")
+                        font.pixelSize: win.body
+                        color: win.colorOf("muted", theme.foreground)
                     }
                 }
             }
@@ -166,29 +336,50 @@ ApplicationWindow {
             ColumnLayout {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                spacing: 10
+                spacing: 0
 
                 ColumnLayout {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
-                    Layout.leftMargin: 20
-                    Layout.rightMargin: 20
-                    Layout.topMargin: 16
-                    Layout.bottomMargin: 16
-                    spacing: 10
+                    Layout.leftMargin: 18
+                    Layout.rightMargin: 18
+                    Layout.topMargin: 14
+                    Layout.bottomMargin: 10
+                    spacing: 12
 
-                    Label {
-                        objectName: "title"
+                    RowLayout {
                         Layout.fillWidth: true
-                        text: backend.selectedName
-                        font.pixelSize: win.body + 8
-                        font.bold: true
-                        elide: Text.ElideRight
-                        horizontalAlignment: Text.AlignLeft
+                        spacing: 10
+                        Label {
+                            objectName: "title"
+                            text: backend.selectedName
+                            font.pixelSize: win.body + 10
+                            font.bold: true
+                            elide: Text.ElideRight
+                            Layout.fillWidth: true
+                            horizontalAlignment: Text.AlignLeft
+                        }
+                        Chip {
+                            label: backend.selectedShort
+                            ink: win.statusInk
+                        }
                     }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+                        Chip { label: "127.0.0.1:" + backend.selectedPort }
+                        Chip {
+                            label: backend.selectedUser
+                            visible: backend.selectedUser !== ""
+                        }
+                        Item { Layout.fillWidth: true }
+                    }
+
                     Label {
                         objectName: "detail"
                         Layout.fillWidth: true
+                        visible: !backend.selectedReady
                         text: backend.selectedDetail
                         wrapMode: Text.Wrap
                         font.pixelSize: win.body
@@ -196,99 +387,98 @@ ApplicationWindow {
                         color: win.colorOf("muted", theme.foreground)
                     }
 
-                    Label {
-                        text: qsTr("Query")
-                        font.pixelSize: win.body
-                        font.bold: true
-                        horizontalAlignment: Text.AlignLeft
-                    }
-
-                    Item {
+                    Rectangle {
                         Layout.fillWidth: true
-                        Layout.preferredHeight: Math.max(120, win.body * 7)
+                        Layout.preferredHeight: Math.max(132, win.body * 8)
+                        radius: theme.radius
+                        color: theme.light ? theme.background : win.colorOf("lighter_background", theme.background)
+                        border.color: queryField.activeFocus ? theme.accent : win.colorOf("selection", theme.foreground)
+                        border.width: 1
+                        clip: true
 
-                        TextArea {
-                            id: queryField
-                            objectName: "query"
+                        ColumnLayout {
                             anchors.fill: parent
-                            wrapMode: TextEdit.Wrap
-                            selectByMouse: true
-                            // A replaced background drops the control's own padding,
-                            // and Material floats placeholderText over the border.
-                            topPadding: 8
-                            bottomPadding: 8
-                            leftPadding: 10
-                            rightPadding: 10
-                            // SQL stays left to right in every language.
-                            LayoutMirroring.enabled: false
-                            horizontalAlignment: Text.AlignLeft
-                            font.family: "monospace"
-                            font.pixelSize: win.body
-                            color: theme.foreground
-                            Material.roundedScale: theme.radius
-                            background: Rectangle {
-                                color: theme.light ? theme.background : win.colorOf("lighter_background", theme.background)
-                                radius: Math.min(4, theme.radius)
-                                border.color: queryField.activeFocus ? theme.accent : win.colorOf("selection", theme.foreground)
-                                border.width: 1
-                            }
-                        }
-                        Label {
-                            anchors.left: parent.left
-                            anchors.top: parent.top
-                            anchors.leftMargin: 10
-                            anchors.topMargin: 8
-                            visible: queryField.length === 0
-                            enabled: false
-                            text: backend.selectedExample
-                            color: win.colorOf("muted", theme.foreground)
-                            font: queryField.font
-                        }
-                    }
+                            anchors.margins: 8
+                            spacing: 6
 
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: 8
-
-                        Button {
-                            id: runButton
-                            objectName: "runButton"
-                            text: qsTr("Run")
-                            highlighted: true
-                            enabled: backend.selectedReady && !backend.running && queryField.length > 0
-                            font.pixelSize: win.body
-                            Material.roundedScale: theme.radius
-                            focusPolicy: Qt.NoFocus
-                            onClicked: win.runQuery()
-                            contentItem: Label {
-                                text: runButton.text
-                                font: runButton.font
-                                color: runButton.enabled ? theme.accentForeground : win.colorOf("muted", theme.foreground)
-                                horizontalAlignment: Text.AlignHCenter
-                                verticalAlignment: Text.AlignVCenter
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 8
+                                Label {
+                                    text: qsTr("Query")
+                                    font.pixelSize: win.body
+                                    font.bold: true
+                                    horizontalAlignment: Text.AlignLeft
+                                }
+                                Chip { label: "Ctrl+Enter" }
+                                Item { Layout.fillWidth: true }
+                                Label {
+                                    visible: backend.running
+                                    text: qsTr("Running...")
+                                    font.pixelSize: win.body
+                                    color: win.colorOf("muted", theme.foreground)
+                                }
+                                Button {
+                                    objectName: "cancelButton"
+                                    text: qsTr("Cancel")
+                                    visible: backend.running
+                                    font.pixelSize: win.body
+                                    Material.roundedScale: theme.radius
+                                    focusPolicy: Qt.NoFocus
+                                    onClicked: backend.cancel()
+                                }
+                                Button {
+                                    id: runButton
+                                    objectName: "runButton"
+                                    text: qsTr("Run")
+                                    highlighted: true
+                                    enabled: backend.selectedReady && !backend.running && queryField.length > 0
+                                    font.pixelSize: win.body
+                                    Material.roundedScale: theme.radius
+                                    focusPolicy: Qt.NoFocus
+                                    onClicked: win.runQuery()
+                                    contentItem: Label {
+                                        text: runButton.text
+                                        font: runButton.font
+                                        color: runButton.enabled ? theme.accentForeground : win.colorOf("muted", theme.foreground)
+                                        horizontalAlignment: Text.AlignHCenter
+                                        verticalAlignment: Text.AlignVCenter
+                                    }
+                                }
                             }
-                        }
-                        Button {
-                            objectName: "cancelButton"
-                            text: qsTr("Cancel")
-                            visible: backend.running
-                            font.pixelSize: win.body
-                            Material.roundedScale: theme.radius
-                            focusPolicy: Qt.NoFocus
-                            onClicked: backend.cancel()
-                        }
-                        Label {
-                            visible: backend.running
-                            text: qsTr("Running...")
-                            font.pixelSize: win.body
-                            color: win.colorOf("muted", theme.foreground)
-                        }
-                        Item { Layout.fillWidth: true }
-                        Label {
-                            visible: win.resultPage === 2
-                            text: qsTr("%Ln rows", "", backend.rows.length)
-                            font.pixelSize: win.body
-                            color: win.colorOf("muted", theme.foreground)
+
+                            Item {
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+                                TextArea {
+                                    id: queryField
+                                    objectName: "query"
+                                    anchors.fill: parent
+                                    wrapMode: TextEdit.Wrap
+                                    selectByMouse: true
+                                    topPadding: 4
+                                    bottomPadding: 4
+                                    leftPadding: 2
+                                    rightPadding: 2
+                                    LayoutMirroring.enabled: false
+                                    horizontalAlignment: Text.AlignLeft
+                                    font.family: "monospace"
+                                    font.pixelSize: win.body
+                                    color: theme.foreground
+                                    background: null
+                                }
+                                Label {
+                                    anchors.left: parent.left
+                                    anchors.top: parent.top
+                                    anchors.leftMargin: 2
+                                    anchors.topMargin: 4
+                                    visible: queryField.length === 0
+                                    enabled: false
+                                    text: backend.selectedExample
+                                    color: win.colorOf("muted", theme.foreground)
+                                    font: queryField.font
+                                }
+                            }
                         }
                     }
 
@@ -302,63 +492,64 @@ ApplicationWindow {
                         color: win.colorOf("yellow", theme.foreground)
                     }
 
-                    StackLayout {
+                    Rectangle {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
-                        currentIndex: win.resultPage
+                        radius: theme.radius
+                        color: theme.background
+                        border.color: win.colorOf("selection", theme.foreground)
+                        border.width: 1
+                        clip: true
 
                         Item {
-                            Label {
-                                objectName: "empty"
-                                anchors.left: parent.left
-                                anchors.right: parent.right
-                                anchors.top: parent.top
-                                text: qsTr("Run a query to see rows here.")
-                                wrapMode: Text.Wrap
-                                font.pixelSize: win.body
-                                color: win.colorOf("muted", theme.foreground)
-                            }
-                        }
-                        Item {
-                            Label {
-                                objectName: "error"
-                                anchors.left: parent.left
-                                anchors.right: parent.right
-                                anchors.top: parent.top
-                                text: backend.error
-                                wrapMode: Text.Wrap
-                                font.pixelSize: win.body
-                                color: win.colorOf("red", theme.foreground)
-                            }
-                        }
-                        Item {
-                            // Columns stay left to right; the pane around them mirrors.
-                            LayoutMirroring.enabled: false
+                            anchors.fill: parent
+                            visible: win.resultPage === 2
 
                             Rectangle {
                                 id: resultHeader
                                 anchors.left: parent.left
                                 anchors.right: parent.right
                                 anchors.top: parent.top
-                                height: win.body + 16
+                                height: win.body + 18
                                 color: win.colorOf("selection", "transparent")
-                                Row {
+                                RowLayout {
                                     anchors.fill: parent
-                                    anchors.leftMargin: 8
-                                    spacing: 0
-                                    Repeater {
-                                        model: backend.columns
-                                        Label {
-                                            required property string modelData
-                                            width: 160
-                                            height: resultHeader.height
-                                            text: modelData
-                                            font.bold: true
-                                            font.family: "monospace"
-                                            font.pixelSize: win.body
-                                            elide: Text.ElideRight
-                                            verticalAlignment: Text.AlignVCenter
-                                        }
+                                    anchors.leftMargin: 12
+                                    anchors.rightMargin: 12
+                                    Label {
+                                        text: qsTr("Result")
+                                        font.bold: true
+                                        font.pixelSize: win.body
+                                        Layout.fillWidth: true
+                                    }
+                                    Label {
+                                        text: qsTr("%Ln rows", "", backend.rows.length)
+                                        font.pixelSize: Math.max(11, win.body - 1)
+                                        color: win.colorOf("muted", theme.foreground)
+                                    }
+                                }
+                            }
+                            Row {
+                                id: columnNames
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.top: resultHeader.bottom
+                                height: win.body + 12
+                                spacing: 0
+                                Repeater {
+                                    model: backend.columns
+                                    Label {
+                                        required property string modelData
+                                        width: 168
+                                        height: columnNames.height
+                                        leftPadding: 10
+                                        text: modelData
+                                        font.bold: true
+                                        font.family: "monospace"
+                                        font.pixelSize: Math.max(11, win.body - 1)
+                                        color: win.colorOf("muted", theme.foreground)
+                                        elide: Text.ElideRight
+                                        verticalAlignment: Text.AlignVCenter
                                     }
                                 }
                             }
@@ -366,28 +557,30 @@ ApplicationWindow {
                                 objectName: "result"
                                 anchors.left: parent.left
                                 anchors.right: parent.right
-                                anchors.top: resultHeader.bottom
+                                anchors.top: columnNames.bottom
                                 anchors.bottom: parent.bottom
                                 clip: true
-                                spacing: 0
                                 model: backend.rows
                                 delegate: Rectangle {
                                     required property var modelData
                                     required property int index
                                     width: ListView.view.width
-                                    height: Math.max(28, win.body + 14)
-                                    color: index % 2 === 0 ? "transparent" : win.colorOf("lighter_background", "transparent")
+                                    height: Math.max(30, win.body + 14)
+                                    color: rowMouse.containsMouse ? win.colorOf("selection", "transparent")
+                                         : index % 2 === 0 ? "transparent"
+                                         : win.colorOf("lighter_background", "transparent")
                                     Row {
                                         anchors.fill: parent
-                                        anchors.leftMargin: 8
+                                        spacing: 0
                                         Repeater {
                                             model: modelData
                                             Label {
                                                 required property int index
                                                 required property var modelData
                                                 objectName: index === 0 ? "cell" : ""
-                                                width: 160
+                                                width: 168
                                                 height: parent.height
+                                                leftPadding: 10
                                                 text: modelData
                                                 font.family: "monospace"
                                                 font.pixelSize: win.body
@@ -396,35 +589,86 @@ ApplicationWindow {
                                             }
                                         }
                                     }
+                                    MouseArea {
+                                        id: rowMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                    }
                                 }
                             }
+                        }
+
+                        TextArea {
+                            anchors.fill: parent
+                            anchors.margins: 12
+                            visible: win.resultPage === 3
+                            objectName: "resultText"
+                            text: backend.resultText !== "" ? backend.resultText : qsTr("Done.")
+                            readOnly: true
+                            wrapMode: TextEdit.Wrap
+                            selectByMouse: true
+                            LayoutMirroring.enabled: false
+                            horizontalAlignment: Text.AlignLeft
+                            font.family: "monospace"
+                            font.pixelSize: win.body
+                            color: theme.foreground
+                            background: null
+                        }
+
+                        Column {
+                            anchors.centerIn: parent
+                            width: Math.min(parent.width - 48, 420)
+                            spacing: 8
+                            visible: win.resultPage === 0 || win.resultPage === 1
                             Label {
-                                anchors.left: parent.left
-                                anchors.top: resultHeader.bottom
-                                anchors.topMargin: 8
-                                anchors.leftMargin: 8
-                                visible: backend.rows.length === 0
-                                text: qsTr("No rows.")
+                                width: parent.width
+                                horizontalAlignment: Text.AlignHCenter
+                                text: win.resultPage === 1 ? backend.error : qsTr("No result yet")
+                                wrapMode: Text.Wrap
+                                font.pixelSize: win.body + 2
+                                font.bold: win.resultPage !== 1
+                                color: win.resultPage === 1 ? win.colorOf("red", theme.foreground) : theme.foreground
+                            }
+                            Label {
+                                width: parent.width
+                                horizontalAlignment: Text.AlignHCenter
+                                visible: win.resultPage === 0
+                                text: backend.selectedReady ? qsTr("Run a query, or pick a table.") : backend.selectedDetail
+                                wrapMode: Text.Wrap
                                 font.pixelSize: win.body
                                 color: win.colorOf("muted", theme.foreground)
                             }
                         }
-                        Item {
-                            TextArea {
-                                objectName: "resultText"
-                                anchors.fill: parent
-                                text: backend.resultText !== "" ? backend.resultText : qsTr("Done.")
-                                readOnly: true
-                                wrapMode: TextEdit.Wrap
-                                selectByMouse: true
-                                LayoutMirroring.enabled: false
-                                horizontalAlignment: Text.AlignLeft
-                                font.family: "monospace"
-                                font.pixelSize: win.body
-                                color: theme.foreground
-                                background: null
-                            }
-                        }
+                    }
+                }
+
+                Rectangle {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 1
+                    color: win.colorOf("selection", theme.foreground)
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    Layout.leftMargin: 18
+                    Layout.rightMargin: 18
+                    Layout.preferredHeight: win.body + 16
+                    Label {
+                        text: "127.0.0.1:" + backend.selectedPort
+                        font.family: "monospace"
+                        font.pixelSize: Math.max(11, win.body - 1)
+                        color: win.colorOf("muted", theme.foreground)
+                    }
+                    Label {
+                        visible: backend.selectedUser !== ""
+                        text: "·  " + backend.selectedUser
+                        font.pixelSize: Math.max(11, win.body - 1)
+                        color: win.colorOf("muted", theme.foreground)
+                    }
+                    Item { Layout.fillWidth: true }
+                    Label {
+                        text: backend.selectedShort
+                        font.pixelSize: Math.max(11, win.body - 1)
+                        color: win.statusInk
                     }
                 }
             }

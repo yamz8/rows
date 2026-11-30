@@ -428,9 +428,22 @@ private slots:
         QVERIFY(!QFileInfo::exists(mark));
     }
 
+    void listsTablesAndPreviewsThem() {
+        QTemporaryDir dir;
+        script(dir.path(), "psql", "printf 'films\\nactors\\n'\n");
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        Backend backend({database("postgres", server.serverPort(), {"psql"}, "postgresql-libs")}, dir.path());
+        QTRY_VERIFY(backend.selectedReady());
+        QTRY_COMPARE(backend.tables(), QStringList({"films", "actors"}));
+        QCOMPARE(backend.previewQuery("films"), QString("SELECT * FROM \"films\" LIMIT 100"));
+        QCOMPARE(backend.previewQuery("fi;lms"), QString("SELECT * FROM \"films\" LIMIT 100"));
+    }
+
     void emptyQueryIsRefused() {
         QTemporaryDir dir;
-        script(dir.path(), "psql", "echo ran > '" + dir.filePath("ran") + "'\n");
+        // The catalog listing may start the client. An empty query must not.
+        script(dir.path(), "psql", "case \"$*\" in *'SELECT 1'*) echo ran > '" + dir.filePath("ran") + "';; esac\n");
         QTcpServer server;
         QVERIFY(server.listen(QHostAddress::LocalHost));
         Backend backend({database("postgres", server.serverPort(), {"psql"}, "postgresql-libs")}, dir.path());

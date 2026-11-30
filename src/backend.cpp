@@ -203,6 +203,10 @@ Backend::~Backend() {
         m_process->kill();
         m_process->waitForFinished(200);
     }
+    if (m_catalog && m_catalog->state() != QProcess::NotRunning) {
+        m_catalog->kill();
+        m_catalog->waitForFinished(200);
+    }
     for (Slot &slot : m_slots)
         stopProbe(slot);
 }
@@ -262,6 +266,7 @@ void Backend::setSelected(int index) {
     m_selected = index;
     emit selectedChanged();
     emit selectionInfoChanged();
+    loadCatalog();
 }
 
 const Backend::Slot &Backend::current() const {
@@ -292,10 +297,57 @@ QString Backend::selectedExample() const {
     return m_slots.isEmpty() ? QString() : current().spec.example;
 }
 
+QString Backend::selectedShort() const {
+    return m_slots.isEmpty() ? QString() : current().shortText;
+}
+
+int Backend::selectedPort() const {
+    return m_slots.isEmpty() ? 0 : current().spec.port;
+}
+
+QString Backend::selectedUser() const {
+    return m_slots.isEmpty() ? QString() : current().spec.user;
+}
+
+QString Backend::selectedKind() const {
+    const QString id = selectedId();
+    if (id == QLatin1String("redis"))
+        return QStringLiteral("keys");
+    if (id == QLatin1String("mongodb"))
+        return QStringLiteral("collections");
+    return QStringLiteral("tables");
+}
+
+QString Backend::previewQuery(const QString &name) const {
+    QString safe = name;
+    safe.remove(QLatin1Char('"'));
+    safe.remove(QLatin1Char('`'));
+    safe.remove(QLatin1Char('['));
+    safe.remove(QLatin1Char(']'));
+    safe.remove(QLatin1Char(';'));
+    safe = safe.trimmed();
+    if (safe.isEmpty())
+        return {};
+    const QString id = selectedId();
+    if (id == QLatin1String("mysql") || id == QLatin1String("mariadb"))
+        return QStringLiteral("SELECT * FROM `%1` LIMIT 100").arg(safe);
+    if (id == QLatin1String("mssql"))
+        return QStringLiteral("SELECT TOP 100 * FROM [%1]").arg(safe);
+    if (id == QLatin1String("redis"))
+        return QStringLiteral("GET %1").arg(safe);
+    if (id == QLatin1String("mongodb"))
+        return QStringLiteral("db.getCollection(\"%1\").find().limit(100)").arg(safe);
+    return QStringLiteral("SELECT * FROM \"%1\" LIMIT 100").arg(safe);
+}
+
 void Backend::refresh() {
     if (m_demo)
         return;
     ++m_generation;
+    ++m_catalogGeneration;
+    m_tables.clear();
+    m_tablesLoaded = false;
+    emit tablesChanged();
     for (int i = 0; i < m_slots.size(); ++i) {
         m_slots[i].availability = Availability::Checking;
         m_slots[i].ready = false;
@@ -389,6 +441,8 @@ void Backend::applyProbe(int index, bool open, const QString &version) {
     }
     rebuild(index);
     notifyRow(index);
+    if (index == m_selected)
+        loadCatalog();
 }
 
 void Backend::rebuild(int index) {
@@ -802,6 +856,142 @@ void Backend::cancel() {
     m_process->kill();
 }
 
+void Backend::loadCatalog() {
+    ++m_catalogGeneration;
+    if (m_catalog) {
+        m_catalog->disconnect();
+        m_catalog->kill();
+        m_catalog->deleteLater();
+        m_catalog = nullptr;
+    }
+    m_tables.clear();
+    m_tablesLoaded = false;
+    if (m_demo || m_slots.isEmpty() || !current().ready || current().clientPath.isEmpty()) {
+        m_tablesLoaded = !m_demo && (m_slots.isEmpty() || !current().ready);
+        emit tablesChanged();
+        return;
+    }
+
+    const Database &database = current().spec;
+    const int generation = m_catalogGeneration;
+    QStringList args;
+    auto env = QProcessEnvironment::systemEnvironment();
+    env.insert(QStringLiteral("HOME"), m_scratch.path());
+    if (database.id == QLatin1String("postgres")) {
+        args = {QStringLiteral("-X"),
+                QStringLiteral("-h"),
+                database.host,
+                QStringLiteral("-p"),
+                QString::number(database.port),
+                QStringLiteral("-U"),
+                database.user,
+                QStringLiteral("-d"),
+                database.database,
+                QStringLiteral("-w"),
+                QStringLiteral("-t"),
+                QStringLiteral("-A"),
+                QStringLiteral("-c"),
+                QStringLiteral("SELECT c.relname FROM pg_catalog.pg_class c "
+                               "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+                               "WHERE c.relkind = 'r' AND n.nspname = 'public' ORDER BY 1")};
+        env.insert(QStringLiteral("PGCONNECT_TIMEOUT"), QStringLiteral("5"));
+        env.insert(QStringLiteral("PSQL_HISTORY"), QStringLiteral("/dev/null"));
+    } else if (database.id == QLatin1String("mysql") || database.id == QLatin1String("mariadb")) {
+        args = {QStringLiteral("--protocol=TCP"),
+                QStringLiteral("-h"),
+                database.host,
+                QStringLiteral("-P"),
+                QString::number(database.port),
+                QStringLiteral("-u"),
+                database.user,
+                QStringLiteral("--skip-password"),
+                QStringLiteral("--connect-timeout=5"),
+                QStringLiteral("-N"),
+                QStringLiteral("-B"),
+                QStringLiteral("-e"),
+                QStringLiteral("SELECT table_name FROM information_schema.tables "
+                               "WHERE table_schema NOT IN ('mysql','information_schema','performance_schema','sys') "
+                               "ORDER BY 1")};
+    } else if (database.id == QLatin1String("redis")) {
+        args = {QStringLiteral("-h"), database.host, QStringLiteral("-p"), QString::number(database.port),
+                QStringLiteral("--scan"), QStringLiteral("--pattern"), QStringLiteral("*")};
+    } else if (database.id == QLatin1String("mongodb")) {
+        args = {QStringLiteral("--host"),
+                database.host,
+                QStringLiteral("--port"),
+                QString::number(database.port),
+                QStringLiteral("--username"),
+                database.user,
+                QStringLiteral("--password"),
+                database.password,
+                QStringLiteral("--authenticationDatabase"),
+                database.database,
+                QStringLiteral("--quiet"),
+                QStringLiteral("--norc"),
+                QStringLiteral("--eval"),
+                QStringLiteral("db.getCollectionNames().forEach(function (n) { print(n) })")};
+    } else if (database.id == QLatin1String("mssql")) {
+        args = {QStringLiteral("-S"),
+                database.host + QLatin1Char(',') + QString::number(database.port),
+                QStringLiteral("-U"),
+                database.user,
+                QStringLiteral("-C"),
+                QStringLiteral("-d"),
+                database.database,
+                QStringLiteral("-h-1"),
+                QStringLiteral("-W"),
+                QStringLiteral("-Q"),
+                QStringLiteral("SET NOCOUNT ON; SELECT name FROM sys.tables ORDER BY name")};
+        env.insert(QStringLiteral("SQLCMDPASSWORD"), database.password);
+    } else {
+        m_tablesLoaded = true;
+        emit tablesChanged();
+        return;
+    }
+
+    m_catalogOut.clear();
+    m_catalog = new QProcess(this);
+    m_catalog->setProgram(current().clientPath);
+    m_catalog->setArguments(args);
+    m_catalog->setProcessEnvironment(env);
+    m_catalog->setWorkingDirectory(m_scratch.path());
+    connect(m_catalog, &QProcess::readyReadStandardOutput, this, [this] {
+        if (!m_catalog)
+            return;
+        m_catalogOut += m_catalog->readAllStandardOutput();
+        if (m_catalogOut.size() > 64 * 1024) {
+            m_catalogOut.truncate(64 * 1024);
+            m_catalog->kill();
+        }
+    });
+    connect(m_catalog, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this, generation](int code, QProcess::ExitStatus status) { finishCatalog(generation, code, status); });
+    m_catalog->start();
+}
+
+void Backend::finishCatalog(int generation, int code, QProcess::ExitStatus status) {
+    if (generation != m_catalogGeneration)
+        return;
+    if (m_catalog)
+        m_catalogOut += m_catalog->readAllStandardOutput();
+    QStringList names;
+    if (code == 0 && status == QProcess::NormalExit) {
+        for (const QString &line : QString::fromUtf8(m_catalogOut).split(QLatin1Char('\n'))) {
+            const QString name = line.trimmed();
+            if (name.isEmpty() || names.contains(name) || names.size() >= 200)
+                continue;
+            names << name;
+        }
+    }
+    m_tables = names;
+    m_tablesLoaded = true;
+    emit tablesChanged();
+    if (m_catalog) {
+        m_catalog->deleteLater();
+        m_catalog = nullptr;
+    }
+}
+
 void Backend::showDemo() {
     // Made-up films, so a screenshot of the app working carries none of the
     // user's own databases. Refresh is ignored while this is showing.
@@ -817,4 +1007,8 @@ void Backend::showDemo() {
               rowVariant({QStringLiteral("Rashomon"), QStringLiteral("1950"), QStringLiteral("Akira Kurosawa")}),
               rowVariant({QStringLiteral("PlayTime"), QStringLiteral("1967"), QStringLiteral("Jacques Tati")})};
     m_draft = QStringLiteral("SELECT title, year, director FROM films");
+    m_tables = {QStringLiteral("films")};
+    m_tablesLoaded = true;
+    emit resultChanged();
+    emit tablesChanged();
 }
