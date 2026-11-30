@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Rows
+Name[da]=Rækker
+Name[ar]=صفوف
+Comment=Query the databases Omarchy runs in Docker
+Comment[da]=Forespørg de databaser, Omarchy kører i Docker
+Comment[ar]=استعلم قواعد البيانات التي يشغّلها Omarchy في Docker
+Exec=rows
+Icon=rows
+Terminal=false
+Categories=Development;Database;
+StartupWMClass=rows
