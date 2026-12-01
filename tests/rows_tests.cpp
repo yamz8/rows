@@ -174,8 +174,11 @@ QString shellOrPassword(const QString &log) {
 }
 
 QString loggingClient(const QString &directory, const QString &name, const QString &log, const QString &body) {
+    // Several clients append at once. Without a lock, one record is split
+    // across another and the query the test is waiting for never parses.
     return script(directory, name,
-                  "printf '%s\\0' \"$0\" \"$@\" >> '" + log + "'\nprintf '\\n' >> '" + log + "'\n" + body);
+                  "exec 9>>'" + log + ".lock'\nflock 9\nprintf '%s\\0' \"$0\" \"$@\" >> '" + log
+                      + "'\nprintf '\\n' >> '" + log + "'\nflock -u 9\n" + body);
 }
 
 QJsonObject readCatalog(const QString &path) {
@@ -1148,7 +1151,12 @@ private slots:
     void redisOpenTableGetsTheKey() {
         QTemporaryDir dir;
         const QString stdin = dir.filePath("stdin");
-        script(dir.path(), "redis-cli", "cat > '" + stdin + "'\nprintf 'value\\n'\n");
+        // --scan is the catalog. It must not wait on stdin, or the listing never finishes.
+        script(dir.path(), "redis-cli",
+               "case \"$*\" in\n"
+               "  *--scan*) printf 'films\\n' ;;\n"
+               "  *) cat > '" + stdin + "'\nprintf 'value\\n' ;;\n"
+               "esac\n");
         QTcpServer server;
         QVERIFY(server.listen(QHostAddress::LocalHost));
         Backend backend({database("redis", server.serverPort(), {"redis-cli"}, "valkey")}, dir.path());

@@ -487,6 +487,9 @@ void Backend::setup(const QVector<Database> &databases, const QString &clientDir
 Backend::~Backend() {
     // Bump every generation before waiting, so a finished signal delivered
     // while we kill a client cannot touch members that are about to go.
+    // Replaced queries are no longer in the slots above, but they are still
+    // children; destroying a QProcess that has not been reaped warns and can
+    // leave the client running after the window is gone.
     ++m_generation;
     ++m_catalogGeneration;
     ++m_queryGeneration;
@@ -494,19 +497,15 @@ Backend::~Backend() {
     ++m_schemaGeneration;
     ++m_explainGeneration;
     m_limit.stop();
-    const auto kill = [](QProcess *process) {
-        if (process && process->state() != QProcess::NotRunning) {
+    const auto processes = findChildren<QProcess *>(QString(), Qt::FindDirectChildrenOnly);
+    for (QProcess *process : processes)
+        process->disconnect(this);
+    for (QProcess *process : processes)
+        if (process->state() != QProcess::NotRunning)
             process->kill();
+    for (QProcess *process : processes)
+        if (process->state() != QProcess::NotRunning)
             process->waitForFinished(200);
-        }
-    };
-    kill(m_process);
-    kill(m_catalog);
-    kill(m_countProc);
-    kill(m_columnsProc);
-    kill(m_indexesProc);
-    kill(m_keysProc);
-    kill(m_explainProc);
     for (Slot &slot : m_slots)
         stopProbe(slot);
 }
@@ -895,6 +894,8 @@ void Backend::run(const QString &query) {
     startQuery(current(), text);
 }
 
+void retire(QProcess *process);
+
 void Backend::startQuery(const Slot &slot, const QString &query, bool grid) {
     const Database &database = slot.spec;
     QStringList args;
@@ -993,10 +994,7 @@ void Backend::startQuery(const Slot &slot, const QString &query, bool grid) {
     // not land in the grid, and we do not wait for it on this thread.
     const int generation = ++m_queryGeneration;
     if (m_process) {
-        m_process->disconnect(this);
-        if (m_process->state() != QProcess::NotRunning)
-            m_process->kill();
-        m_process->deleteLater();
+        retire(m_process);
         m_process = nullptr;
     }
     m_queryOpen = false;
@@ -1913,13 +1911,25 @@ bool Backend::explainCommand(const Slot &slot, const QString &query, QStringList
     return false;
 }
 
+// Drop a client without destroying the QProcess until it has exited. deleteLater
+// while it is still running is what prints "Destroyed while process is still running".
+void retire(QProcess *process) {
+    if (!process)
+        return;
+    process->disconnect();
+    if (process->state() == QProcess::NotRunning) {
+        process->deleteLater();
+        return;
+    }
+    QObject::connect(process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), process,
+                     &QObject::deleteLater);
+    process->kill();
+}
+
 void Backend::stopProcess(QProcess *&process) {
     if (!process)
         return;
-    process->disconnect(this);
-    if (process->state() != QProcess::NotRunning)
-        process->kill();
-    process->deleteLater();
+    retire(process);
     process = nullptr;
 }
 
