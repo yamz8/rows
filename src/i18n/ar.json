@@ -20,6 +20,7 @@
   "Collections": "المجموعات",
   "Databases": "قواعد البيانات",
   "Done.": "تم.",
+  "Explain is only available for SQL.": "الشرح متاح لـ SQL فقط.",
   "Keys": "المفاتيح",
   "No client": "لا عميل",
   "No collections yet.": "لا مجموعات بعد.",
@@ -48,5 +49,19 @@
   "Showing the first part of a long result.": "يُعرض الجزء الأول من نتيجة طويلة.",
   "The query is empty.": "الاستعلام فارغ.",
   "The query took too long.": "استغرق الاستعلام وقتًا طويلًا.",
-  "Wrong engine": "محرك غير مطابق"
+  "Wrong engine": "محرك غير مطابق",
+  "%1 references %2.%3": "%1 يشير إلى %2.%3",
+  "%1–%2 of %3": "%1–%2 من %3",
+  "CSV": "CSV",
+  "Copied.": "تم النسخ.",
+  "Copy row": "انسخ الصف",
+  "Explain": "اشرح",
+  "Explain the query": "اشرح الاستعلام",
+  "Explaining...": "جارٍ الشرح...",
+  "Filter": "تصفية",
+  "JSON": "JSON",
+  "Next": "التالي",
+  "Page %1": "صفحة %1",
+  "Previous": "السابق",
+  "nullable": "يمكن أن يكون فارغًا"
 }

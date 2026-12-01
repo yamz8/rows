@@ -1,11 +1,18 @@
 #include "backend.h"
 
+#include <QClipboard>
 #include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
+#include <QGuiApplication>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QRegularExpression>
 #include <QStandardPaths>
 #include <QXmlStreamReader>
+
+#include <limits>
 
 namespace {
 
@@ -115,6 +122,287 @@ QVariant rowVariant(const QStringList &cells) {
     return list;
 }
 
+// A value inside a SQL string. MySQL still treats backslash as an escape in
+// literals, so a filter or table name must not be able to end the string.
+QString sqlString(const QString &engine, const QString &value) {
+    QString out;
+    out += QLatin1Char('\'');
+    for (const QChar c : value) {
+        if (c == QLatin1Char('\''))
+            out += QStringLiteral("''");
+        else if (c == QLatin1Char('\\') && (engine == QLatin1String("mysql") || engine == QLatin1String("mariadb")))
+            out += QStringLiteral("\\\\");
+        else
+            out += c;
+    }
+    out += QLatin1Char('\'');
+    return out;
+}
+
+// Quotes an identifier so a table or column name is one token. Stripping the
+// punctuation, as previewQuery does, would turn the name into different SQL.
+QString quoteIdent(const QString &engine, const QString &name) {
+    if (engine == QLatin1String("mysql") || engine == QLatin1String("mariadb")) {
+        QString escaped = name;
+        escaped.replace(QLatin1Char('`'), QStringLiteral("``"));
+        return QLatin1Char('`') + escaped + QLatin1Char('`');
+    }
+    if (engine == QLatin1String("mssql")) {
+        QString escaped = name;
+        escaped.replace(QLatin1Char(']'), QStringLiteral("]]"));
+        return QLatin1Char('[') + escaped + QLatin1Char(']');
+    }
+    QString escaped = name;
+    escaped.replace(QLatin1Char('"'), QStringLiteral("\"\""));
+    return QLatin1Char('"') + escaped + QLatin1Char('"');
+}
+
+// LIKE wildcards and the escape character itself, then quotes. The leading and
+// trailing percent signs are the ones we add, not the user's.
+QString likeLiteral(const QString &engine, const QString &filter) {
+    QString body;
+    for (const QChar c : filter) {
+        if (c == QLatin1Char('!') || c == QLatin1Char('%') || c == QLatin1Char('_'))
+            body += QLatin1Char('!');
+        if (c == QLatin1Char('\''))
+            body += QStringLiteral("''");
+        else if (c == QLatin1Char('\\') && (engine == QLatin1String("mysql") || engine == QLatin1String("mariadb")))
+            body += QStringLiteral("\\\\");
+        else
+            body += c;
+    }
+    return QStringLiteral("'%") + body + QStringLiteral("%'");
+}
+
+bool textish(const QString &type) {
+    const QString t = type.trimmed().toLower();
+    if (t.isEmpty())
+        return false;
+    if (t == QLatin1String("name") || t == QLatin1String("citext") || t == QLatin1String("enum")
+        || t == QLatin1String("set") || t == QLatin1String("string") || t == QLatin1String("uuid")
+        || t == QLatin1String("json") || t == QLatin1String("jsonb") || t == QLatin1String("xml"))
+        return true;
+    return t.contains(QLatin1String("char")) || t.contains(QLatin1String("text")) || t.contains(QLatin1String("clob"))
+           || t.contains(QLatin1String("json")) || t.contains(QLatin1String("xml"));
+}
+
+bool truthy(const QString &value) {
+    const QString t = value.trimmed();
+    return t.compare(QLatin1String("yes"), Qt::CaseInsensitive) == 0 || t == QLatin1String("1")
+           || t.compare(QLatin1String("t"), Qt::CaseInsensitive) == 0
+           || t.compare(QLatin1String("true"), Qt::CaseInsensitive) == 0;
+}
+
+// Side queries print one row per line with this between fields, so a value that
+// contains a comma or a quote still splits the same way on every client.
+constexpr auto kFieldSep = "<|>";
+
+QList<QStringList> splitSep(const QString &text) {
+    QList<QStringList> rows;
+    for (QString line : text.split(QLatin1Char('\n'))) {
+        if (line.endsWith(QLatin1Char('\r')))
+            line.chop(1);
+        line = line.trimmed();
+        if (line.isEmpty() || !line.contains(QLatin1String(kFieldSep)))
+            continue;
+        if (line.startsWith(QLatin1Char('(')) && line.contains(QLatin1String("rows affected")))
+            continue;
+        QStringList fields = line.split(QLatin1String(kFieldSep));
+        for (QString &field : fields)
+            field = field.trimmed();
+        rows << fields;
+    }
+    return rows;
+}
+
+QString joinedFields(const QString &engine, const QStringList &parts) {
+    if (engine == QLatin1String("postgres")) {
+        QStringList bits;
+        for (int i = 0; i < parts.size(); ++i) {
+            if (i)
+                bits << QStringLiteral("'") + QLatin1String(kFieldSep) + QLatin1Char('\'');
+            bits << parts.at(i);
+        }
+        return bits.join(QStringLiteral(" || "));
+    }
+    QStringList bits;
+    for (int i = 0; i < parts.size(); ++i) {
+        if (i)
+            bits << QStringLiteral("'") + QLatin1String(kFieldSep) + QLatin1Char('\'');
+        bits << parts.at(i);
+    }
+    return QStringLiteral("CONCAT(") + bits.join(QStringLiteral(", ")) + QLatin1Char(')');
+}
+
+int parseCount(const QString &text) {
+    for (QString line : text.split(QLatin1Char('\n'))) {
+        line = line.trimmed();
+        if (line.isEmpty())
+            continue;
+        bool ok = false;
+        const qlonglong value = line.toLongLong(&ok);
+        if (!ok || value < 0)
+            continue;
+        return value > std::numeric_limits<int>::max() ? std::numeric_limits<int>::max() : static_cast<int>(value);
+    }
+    return -1;
+}
+
+bool dashLine(const QStringList &fields) {
+    if (fields.isEmpty())
+        return false;
+    for (const QString &field : fields) {
+        if (field.isEmpty())
+            return false;
+        for (const QChar c : field)
+            if (c != QLatin1Char('-') && c != QLatin1Char(' '))
+                return false;
+    }
+    return true;
+}
+
+QString csvField(const QString &value) {
+    if (!value.contains(QLatin1Char(',')) && !value.contains(QLatin1Char('"')) && !value.contains(QLatin1Char('\n'))
+        && !value.contains(QLatin1Char('\r')))
+        return value;
+    QString escaped = value;
+    escaped.replace(QLatin1Char('"'), QStringLiteral("\"\""));
+    return QLatin1Char('"') + escaped + QLatin1Char('"');
+}
+
+bool dollarTag(const QString &tag) {
+    if (tag.size() < 2 || tag.front() != QLatin1Char('$') || tag.back() != QLatin1Char('$'))
+        return false;
+    if (tag.size() == 2)
+        return true;
+    if (!tag.at(1).isLetter() && tag.at(1) != QLatin1Char('_'))
+        return false;
+    for (int i = 2; i < tag.size() - 1; ++i)
+        if (!tag.at(i).isLetterOrNumber() && tag.at(i) != QLatin1Char('_'))
+            return false;
+    return true;
+}
+
+// The statement EXPLAIN will see. Anything after the first semicolon would be
+// a second command, and the client would run it.
+QString firstStatement(const QString &query) {
+    const QString text = query.trimmed();
+    bool inSingle = false;
+    bool inDouble = false;
+    bool inBacktick = false;
+    QString dollar;
+    for (int i = 0; i < text.size(); ++i) {
+        const QChar c = text.at(i);
+        if (!dollar.isEmpty()) {
+            if (text.mid(i, dollar.size()) == dollar) {
+                i += dollar.size() - 1;
+                dollar.clear();
+            }
+            continue;
+        }
+        if (inSingle) {
+            if (c == QLatin1Char('\'') && i + 1 < text.size() && text.at(i + 1) == QLatin1Char('\''))
+                ++i;
+            else if (c == QLatin1Char('\''))
+                inSingle = false;
+            continue;
+        }
+        if (inDouble) {
+            if (c == QLatin1Char('"') && i + 1 < text.size() && text.at(i + 1) == QLatin1Char('"'))
+                ++i;
+            else if (c == QLatin1Char('"'))
+                inDouble = false;
+            continue;
+        }
+        if (inBacktick) {
+            if (c == QLatin1Char('`') && i + 1 < text.size() && text.at(i + 1) == QLatin1Char('`'))
+                ++i;
+            else if (c == QLatin1Char('`'))
+                inBacktick = false;
+            continue;
+        }
+        if (c == QLatin1Char('-') && i + 1 < text.size() && text.at(i + 1) == QLatin1Char('-')) {
+            const int nl = text.indexOf(QLatin1Char('\n'), i);
+            if (nl < 0)
+                return text.trimmed();
+            i = nl;
+            continue;
+        }
+        if (c == QLatin1Char('/') && i + 1 < text.size() && text.at(i + 1) == QLatin1Char('*')) {
+            const int end = text.indexOf(QStringLiteral("*/"), i + 2);
+            if (end < 0)
+                return text.trimmed();
+            i = end + 1;
+            continue;
+        }
+        if (c == QLatin1Char('\'')) {
+            inSingle = true;
+            continue;
+        }
+        if (c == QLatin1Char('"')) {
+            inDouble = true;
+            continue;
+        }
+        if (c == QLatin1Char('`')) {
+            inBacktick = true;
+            continue;
+        }
+        if (c == QLatin1Char('$')) {
+            const int next = text.indexOf(QLatin1Char('$'), i + 1);
+            if (next > i) {
+                const QString tag = text.mid(i, next - i + 1);
+                if (dollarTag(tag)) {
+                    dollar = tag;
+                    i = next;
+                    continue;
+                }
+            }
+        }
+        if (c == QLatin1Char(';'))
+            return text.left(i).trimmed();
+    }
+    return text.trimmed();
+}
+
+QVariantList groupIndexes(const QList<QStringList> &rows) {
+    QVariantList indexes;
+    for (const QStringList &row : rows) {
+        if (row.size() < 3 || row.at(0).isEmpty())
+            continue;
+        const QString name = row.at(0);
+        const bool unique = truthy(row.at(1));
+        const QString column = row.at(2);
+        if (!indexes.isEmpty()) {
+            QVariantMap last = indexes.last().toMap();
+            if (last.value(QStringLiteral("name")).toString() == name) {
+                QVariantList columns = last.value(QStringLiteral("columns")).toList();
+                columns << column;
+                last.insert(QStringLiteral("columns"), columns);
+                indexes.last() = last;
+                continue;
+            }
+        }
+        QVariantMap index;
+        index.insert(QStringLiteral("name"), name);
+        index.insert(QStringLiteral("unique"), unique);
+        index.insert(QStringLiteral("columns"), QVariantList{column});
+        indexes << index;
+    }
+    return indexes;
+}
+
+bool explainEngine(const QString &id) {
+    return id == QLatin1String("postgres") || id == QLatin1String("mysql") || id == QLatin1String("mariadb");
+}
+
+bool sqlEngine(const QString &id) {
+    return explainEngine(id) || id == QLatin1String("mssql");
+}
+
+QString schemaNotIn() {
+    return QStringLiteral("('mysql','information_schema','performance_schema','sys')");
+}
+
 QList<QStringList> splitCsv(const QString &text) {
     QList<QStringList> rows;
     QStringList row;
@@ -197,16 +485,28 @@ void Backend::setup(const QVector<Database> &databases, const QString &clientDir
 }
 
 Backend::~Backend() {
+    // Bump every generation before waiting, so a finished signal delivered
+    // while we kill a client cannot touch members that are about to go.
     ++m_generation;
+    ++m_catalogGeneration;
+    ++m_queryGeneration;
+    ++m_countGeneration;
+    ++m_schemaGeneration;
+    ++m_explainGeneration;
     m_limit.stop();
-    if (m_process && m_process->state() != QProcess::NotRunning) {
-        m_process->kill();
-        m_process->waitForFinished(200);
-    }
-    if (m_catalog && m_catalog->state() != QProcess::NotRunning) {
-        m_catalog->kill();
-        m_catalog->waitForFinished(200);
-    }
+    const auto kill = [](QProcess *process) {
+        if (process && process->state() != QProcess::NotRunning) {
+            process->kill();
+            process->waitForFinished(200);
+        }
+    };
+    kill(m_process);
+    kill(m_catalog);
+    kill(m_countProc);
+    kill(m_columnsProc);
+    kill(m_indexesProc);
+    kill(m_keysProc);
+    kill(m_explainProc);
     for (Slot &slot : m_slots)
         stopProbe(slot);
 }
@@ -266,6 +566,9 @@ void Backend::setSelected(int index) {
     m_selected = index;
     emit selectedChanged();
     emit selectionInfoChanged();
+    // The open table belonged to the previous engine. Leaving its name would
+    // make the next page change send that engine's SQL to this one.
+    resetBrowse();
     loadCatalog();
 }
 
@@ -517,6 +820,13 @@ void Backend::retranslate() {
     if (!m_slots.isEmpty())
         emit dataChanged(index(0), index(m_slots.size() - 1));
     emit selectionInfoChanged();
+    if (m_explainUnavailable) {
+        const QString next = tr("Explain is only available for SQL.");
+        if (next != m_explainText) {
+            m_explainText = next;
+            emit explainChanged();
+        }
+    }
     if (m_notice == Notice::None || m_notice == Notice::Client)
         return;
     const QString next = noticeText();
@@ -581,10 +891,11 @@ void Backend::run(const QString &query) {
     m_error.clear();
     m_notice = Notice::None;
     emit resultChanged();
+    m_lastQuery = text;
     startQuery(current(), text);
 }
 
-void Backend::startQuery(const Slot &slot, const QString &query) {
+void Backend::startQuery(const Slot &slot, const QString &query, bool grid) {
     const Database &database = slot.spec;
     QStringList args;
     QByteArray input;
@@ -657,7 +968,9 @@ void Backend::startQuery(const Slot &slot, const QString &query) {
                 QStringLiteral("--eval"),
                 query};
     } else if (database.id == QLatin1String("mssql")) {
-        m_format = Format::Text;
+        // A browse needs a separator the parser can trust. run() stays on the
+        // client's own text layout, which the existing tests look at.
+        m_format = grid ? Format::Delimited : Format::Text;
         args = {QStringLiteral("-S"),
                 database.host + QLatin1Char(',') + QString::number(database.port),
                 QStringLiteral("-U"),
@@ -666,14 +979,28 @@ void Backend::startQuery(const Slot &slot, const QString &query) {
                 QStringLiteral("-d"),
                 database.database,
                 QStringLiteral("-b"),
-                QStringLiteral("-W"),
-                QStringLiteral("-Q"),
-                query};
+                QStringLiteral("-W")};
+        if (grid)
+            args << QStringLiteral("-s") << QString(QChar(0x1f));
+        args << QStringLiteral("-Q") << query;
         env.insert(QStringLiteral("SQLCMDPASSWORD"), database.password);
     } else {
         setNotice(Notice::Failed, database.clients.value(0));
         return;
     }
+
+    // A page change replaces the query in flight. The old client's exit must
+    // not land in the grid, and we do not wait for it on this thread.
+    const int generation = ++m_queryGeneration;
+    if (m_process) {
+        m_process->disconnect(this);
+        if (m_process->state() != QProcess::NotRunning)
+            m_process->kill();
+        m_process->deleteLater();
+        m_process = nullptr;
+    }
+    m_queryOpen = false;
+    m_limit.stop();
 
     m_stdout.clear();
     m_stderr.clear();
@@ -686,23 +1013,39 @@ void Backend::startQuery(const Slot &slot, const QString &query) {
     m_process->setProcessEnvironment(env);
     m_process->setWorkingDirectory(m_scratch.path());
     m_process->setProcessChannelMode(QProcess::SeparateChannels);
-    connect(m_process, &QProcess::readyReadStandardOutput, this, &Backend::readOutput);
-    connect(m_process, &QProcess::readyReadStandardError, this, &Backend::readErrors);
-    connect(m_process, &QProcess::started, this, [this, input] {
-        if (!m_process || input.isEmpty())
+    connect(m_process, &QProcess::readyReadStandardOutput, this, [this, generation] {
+        if (generation != m_queryGeneration)
+            return;
+        readOutput();
+    });
+    connect(m_process, &QProcess::readyReadStandardError, this, [this, generation] {
+        if (generation != m_queryGeneration)
+            return;
+        readErrors();
+    });
+    connect(m_process, &QProcess::started, this, [this, generation, input] {
+        if (generation != m_queryGeneration || !m_process || input.isEmpty())
             return;
         m_process->write(input);
         m_process->closeWriteChannel();
     });
-    connect(m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+    connect(m_process, &QProcess::errorOccurred, this, [this, generation](QProcess::ProcessError error) {
+        if (generation != m_queryGeneration)
+            return;
         if (error == QProcess::FailedToStart)
             finishQuery(-1, QProcess::CrashExit);
     });
     connect(m_process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
-            [this](int code, QProcess::ExitStatus status) { finishQuery(code, status); });
+            [this, generation](int code, QProcess::ExitStatus status) {
+                if (generation != m_queryGeneration)
+                    return;
+                finishQuery(code, status);
+            });
     m_queryOpen = true;
+    const bool wasRunning = m_running;
     m_running = true;
-    emit runningChanged();
+    if (!wasRunning)
+        emit runningChanged();
     m_limit.start();
     m_process->start();
 }
@@ -759,16 +1102,33 @@ void Backend::finishQuery(int code, QProcess::ExitStatus status) {
     } else if (m_format == Format::Csv) {
         m_error.clear();
         m_notice = Notice::None;
+        // Replace, don't append: a later page must not keep the previous page's rows.
+        m_columns.clear();
+        m_rows.clear();
+        m_resultText.clear();
         takeCsv(out);
         emit resultChanged();
     } else if (m_format == Format::Xml) {
         m_error.clear();
         m_notice = Notice::None;
+        m_columns.clear();
+        m_rows.clear();
+        m_resultText.clear();
         takeXml(out);
+        emit resultChanged();
+    } else if (m_format == Format::Delimited) {
+        m_error.clear();
+        m_notice = Notice::None;
+        m_columns.clear();
+        m_rows.clear();
+        m_resultText.clear();
+        takeDelimited(out);
         emit resultChanged();
     } else {
         m_error.clear();
         m_notice = Notice::None;
+        m_columns.clear();
+        m_rows.clear();
         takeText(out);
         if (m_resultText.trimmed().isEmpty() && !err.isEmpty())
             setNotice(Notice::Client, err);
@@ -847,6 +1207,42 @@ void Backend::takeXml(const QString &text) {
 void Backend::takeText(const QString &text) {
     m_resultText = text;
     m_done = text.trimmed().isEmpty();
+}
+
+void Backend::takeDelimited(const QString &text) {
+    const QChar sep(0x1f);
+    if (!text.contains(sep)) {
+        m_resultText = text;
+        m_done = text.trimmed().isEmpty();
+        return;
+    }
+    QList<QStringList> parsed;
+    for (QString line : text.split(QLatin1Char('\n'))) {
+        if (line.endsWith(QLatin1Char('\r')))
+            line.chop(1);
+        const QString trimmed = line.trimmed();
+        if (trimmed.isEmpty())
+            continue;
+        if (trimmed.startsWith(QLatin1Char('(')) && trimmed.contains(QLatin1String("rows affected")))
+            continue;
+        QStringList fields = line.split(sep);
+        for (QString &field : fields)
+            field = field.trimmed();
+        parsed << fields;
+    }
+    if (parsed.isEmpty()) {
+        m_resultText = text;
+        m_done = true;
+        return;
+    }
+    int start = 1;
+    if (parsed.size() >= 2 && dashLine(parsed.at(1)))
+        start = 2;
+    m_columns = parsed.first();
+    for (int i = start; i < parsed.size() && m_rows.size() < kMaxRows; ++i)
+        m_rows << rowVariant(parsed.at(i));
+    if (parsed.size() - start > kMaxRows)
+        m_truncated = true;
 }
 
 void Backend::cancel() {
@@ -1011,4 +1407,773 @@ void Backend::showDemo() {
     m_tablesLoaded = true;
     emit resultChanged();
     emit tablesChanged();
+}
+
+void Backend::resetBrowse() {
+    ++m_countGeneration;
+    ++m_schemaGeneration;
+    stopProcess(m_countProc);
+    stopProcess(m_columnsProc);
+    stopProcess(m_indexesProc);
+    stopProcess(m_keysProc);
+    const bool browse = !m_openTableName.isEmpty() || m_page != 0 || m_totalRows != -1 || !m_filter.isEmpty()
+                        || !m_sortColumns.isEmpty();
+    m_openTableName.clear();
+    m_page = 0;
+    m_totalRows = -1;
+    m_filter.clear();
+    m_sortColumns.clear();
+    m_sortAscending.clear();
+    if (browse)
+        emit browseChanged();
+    const bool schema = !m_schemaColumns.isEmpty() || !m_schemaIndexes.isEmpty() || !m_schemaKeys.isEmpty();
+    m_schemaColumns.clear();
+    m_schemaIndexes.clear();
+    m_schemaKeys.clear();
+    if (schema)
+        emit schemaChanged();
+}
+
+void Backend::openTable(const QString &name) {
+    if (name.isEmpty() || m_slots.isEmpty())
+        return;
+    // Demo data is a picture of a result, not a database. Naming the table is
+    // enough; a client here would be the machine's own.
+    if (m_demo) {
+        if (m_openTableName != name) {
+            m_openTableName = name;
+            emit browseChanged();
+        }
+        return;
+    }
+    m_openTableName = name;
+    m_page = 0;
+    m_totalRows = -1;
+    m_sortColumns.clear();
+    m_sortAscending.clear();
+    const bool hadSchema = !m_schemaColumns.isEmpty() || !m_schemaIndexes.isEmpty() || !m_schemaKeys.isEmpty();
+    m_schemaColumns.clear();
+    m_schemaIndexes.clear();
+    m_schemaKeys.clear();
+    m_columns.clear();
+    m_rows.clear();
+    m_resultText.clear();
+    m_error.clear();
+    m_notice = Notice::None;
+    m_done = false;
+    m_truncated = false;
+    m_resultId = selectedId();
+    emit browseChanged();
+    emit resultChanged();
+    if (hadSchema)
+        emit schemaChanged();
+    if (!current().ready || current().clientPath.isEmpty()) {
+        ++m_schemaGeneration;
+        ++m_countGeneration;
+        stopProcess(m_countProc);
+        stopProcess(m_columnsProc);
+        stopProcess(m_indexesProc);
+        stopProcess(m_keysProc);
+        setNotice(Notice::Status, current().detail);
+        return;
+    }
+    const QString id = selectedId();
+    if (id == QLatin1String("redis") || id == QLatin1String("mongodb")) {
+        ++m_schemaGeneration;
+        ++m_countGeneration;
+        stopProcess(m_countProc);
+        stopProcess(m_columnsProc);
+        stopProcess(m_indexesProc);
+        stopProcess(m_keysProc);
+        const QString query = previewQuery(name);
+        if (query.isEmpty())
+            return;
+        m_lastQuery = query;
+        startQuery(current(), query);
+        return;
+    }
+    reloadBrowse(true);
+    startSchema();
+}
+
+void Backend::setPage(int page) {
+    if (page < 0)
+        page = 0;
+    if (m_totalRows >= 0) {
+        const int last = m_totalRows == 0 ? 0 : (m_totalRows - 1) / kPageSize;
+        if (page > last)
+            page = last;
+    }
+    if (page == m_page)
+        return;
+    m_page = page;
+    emit browseChanged();
+    reloadBrowse(false);
+}
+
+void Backend::setFilter(const QString &filter) {
+    if (filter == m_filter)
+        return;
+    m_filter = filter;
+    m_page = 0;
+    emit browseChanged();
+    reloadBrowse(true);
+}
+
+void Backend::toggleSort(const QString &column, bool add) {
+    if (column.isEmpty())
+        return;
+    const int existing = m_sortColumns.indexOf(column);
+    if (!add) {
+        if (m_sortColumns.size() == 1 && existing == 0)
+            m_sortAscending[0] = !m_sortAscending.at(0).toBool();
+        else {
+            m_sortColumns = {column};
+            m_sortAscending = {true};
+        }
+    } else if (existing >= 0) {
+        m_sortAscending[existing] = !m_sortAscending.at(existing).toBool();
+    } else {
+        m_sortColumns << column;
+        m_sortAscending << true;
+    }
+    emit browseChanged();
+    reloadBrowse(false);
+}
+
+void Backend::reloadBrowse(bool recount) {
+    if (m_demo || m_slots.isEmpty() || m_openTableName.isEmpty())
+        return;
+    if (!current().ready || current().clientPath.isEmpty())
+        return;
+    const QString id = selectedId();
+    m_resultId = id;
+    if (id == QLatin1String("redis") || id == QLatin1String("mongodb")) {
+        const QString query = previewQuery(m_openTableName);
+        if (query.isEmpty())
+            return;
+        m_lastQuery = query;
+        startQuery(current(), query);
+        return;
+    }
+    if (!sqlEngine(id))
+        return;
+    const bool hadError = !m_error.isEmpty() || m_notice != Notice::None;
+    m_error.clear();
+    m_notice = Notice::None;
+    if (hadError)
+        emit resultChanged();
+    const QString sql = browseSql();
+    m_lastQuery = sql;
+    startQuery(current(), sql, true);
+    if (recount)
+        startCount();
+}
+
+QString Backend::tableLiteral() const {
+    return sqlString(selectedId(), m_openTableName);
+}
+
+QString Backend::filterClause() const {
+    // Until the column types arrive, a WHERE built from the result grid would
+    // be a guess, and a guess that quotes nothing is an injection. Wait.
+    if (m_filter.isEmpty() || m_schemaColumns.isEmpty())
+        return {};
+    const QString engine = selectedId();
+    const QString op = engine == QLatin1String("postgres") ? QStringLiteral("ILIKE") : QStringLiteral("LIKE");
+    const QString pattern = likeLiteral(engine, m_filter);
+    QStringList parts;
+    for (const QVariant &columnVar : m_schemaColumns) {
+        const QVariantMap column = columnVar.toMap();
+        if (!textish(column.value(QStringLiteral("type")).toString()))
+            continue;
+        parts << quoteIdent(engine, column.value(QStringLiteral("name")).toString()) + QLatin1Char(' ') + op
+                     + QLatin1Char(' ') + pattern + QStringLiteral(" ESCAPE '!'");
+    }
+    if (parts.isEmpty())
+        return {};
+    return QStringLiteral(" WHERE (") + parts.join(QStringLiteral(" OR ")) + QLatin1Char(')');
+}
+
+QString Backend::orderClause() const {
+    const QString engine = selectedId();
+    QStringList parts;
+    for (int i = 0; i < m_sortColumns.size(); ++i) {
+        const bool asc = i >= m_sortAscending.size() || m_sortAscending.at(i).toBool();
+        parts << quoteIdent(engine, m_sortColumns.at(i)) + (asc ? QStringLiteral(" ASC") : QStringLiteral(" DESC"));
+    }
+    if (parts.isEmpty()) {
+        // OFFSET/FETCH is a syntax error without ORDER BY. This one does not
+        // pretend the user sorted by a column.
+        if (engine == QLatin1String("mssql"))
+            return QStringLiteral(" ORDER BY (SELECT NULL)");
+        return {};
+    }
+    return QStringLiteral(" ORDER BY ") + parts.join(QStringLiteral(", "));
+}
+
+QString Backend::limitClause() const {
+    const int offset = m_page * kPageSize;
+    if (selectedId() == QLatin1String("mssql"))
+        return QStringLiteral(" OFFSET %1 ROWS FETCH NEXT %2 ROWS ONLY").arg(offset).arg(kPageSize);
+    return QStringLiteral(" LIMIT %1 OFFSET %2").arg(kPageSize).arg(offset);
+}
+
+QString Backend::browseSql() const {
+    return QStringLiteral("SELECT * FROM ") + quoteIdent(selectedId(), m_openTableName) + filterClause() + orderClause()
+           + limitClause();
+}
+
+QString Backend::countSql() const {
+    return QStringLiteral("SELECT COUNT(*) FROM ") + quoteIdent(selectedId(), m_openTableName) + filterClause();
+}
+
+QString Backend::columnsSql() const {
+    const QString engine = selectedId();
+    const QString lit = tableLiteral();
+    const QString fields = joinedFields(engine, {QStringLiteral("column_name"), QStringLiteral("data_type"),
+                                                  QStringLiteral("is_nullable")});
+    if (engine == QLatin1String("postgres"))
+        return QStringLiteral("SELECT ") + fields
+               + QStringLiteral(" FROM information_schema.columns WHERE table_schema = 'public' AND table_name = ")
+               + lit + QStringLiteral(" ORDER BY ordinal_position");
+    if (engine == QLatin1String("mssql"))
+        return QStringLiteral("SELECT ")
+               + joinedFields(engine, {QStringLiteral("COLUMN_NAME"), QStringLiteral("DATA_TYPE"),
+                                        QStringLiteral("IS_NULLABLE")})
+               + QStringLiteral(" FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = ") + lit
+               + QStringLiteral(" ORDER BY ORDINAL_POSITION");
+    return QStringLiteral("SELECT ") + fields + QStringLiteral(" FROM information_schema.columns WHERE table_name = ")
+           + lit + QStringLiteral(" AND table_schema = (SELECT MIN(table_schema) FROM information_schema.tables "
+                                  "WHERE table_name = ")
+           + lit + QStringLiteral(" AND table_schema NOT IN ") + schemaNotIn() + QStringLiteral(") ORDER BY ordinal_position");
+}
+
+QString Backend::indexesSql() const {
+    const QString engine = selectedId();
+    const QString lit = tableLiteral();
+    if (engine == QLatin1String("postgres"))
+        return QStringLiteral("SELECT ")
+               + joinedFields(engine, {QStringLiteral("i.relname"),
+                                        QStringLiteral("CASE WHEN ix.indisunique THEN '1' ELSE '0' END"),
+                                        QStringLiteral("a.attname")})
+               + QStringLiteral(" FROM pg_catalog.pg_index ix "
+                                "JOIN pg_catalog.pg_class t ON t.oid = ix.indrelid "
+                                "JOIN pg_catalog.pg_class i ON i.oid = ix.indexrelid "
+                                "JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace "
+                                "JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY (ix.indkey) "
+                                "WHERE n.nspname = 'public' AND a.attnum > 0 AND t.relname = ")
+               + lit + QStringLiteral(" ORDER BY i.relname, array_position(ix.indkey, a.attnum)");
+    if (engine == QLatin1String("mssql"))
+        return QStringLiteral("SELECT ")
+               + joinedFields(engine, {QStringLiteral("i.name"),
+                                        QStringLiteral("CASE WHEN i.is_unique = 1 THEN '1' ELSE '0' END"),
+                                        QStringLiteral("c.name")})
+               + QStringLiteral(" FROM sys.indexes i "
+                                "JOIN sys.index_columns ic ON i.object_id = ic.object_id AND i.index_id = ic.index_id "
+                                "JOIN sys.columns c ON ic.object_id = c.object_id AND ic.column_id = c.column_id "
+                                "JOIN sys.tables t ON i.object_id = t.object_id "
+                                "WHERE i.name IS NOT NULL AND ic.is_included_column = 0 AND t.name = ")
+               + lit + QStringLiteral(" ORDER BY i.name, ic.key_ordinal");
+    return QStringLiteral("SELECT ")
+           + joinedFields(engine, {QStringLiteral("index_name"), QStringLiteral("IF(non_unique = 0, '1', '0')"),
+                                   QStringLiteral("column_name")})
+           + QStringLiteral(" FROM information_schema.statistics WHERE table_name = ") + lit
+           + QStringLiteral(" AND table_schema = (SELECT MIN(table_schema) FROM information_schema.tables "
+                            "WHERE table_name = ")
+           + lit + QStringLiteral(" AND table_schema NOT IN ") + schemaNotIn()
+           + QStringLiteral(") ORDER BY index_name, seq_in_index");
+}
+
+QString Backend::keysSql() const {
+    const QString engine = selectedId();
+    const QString lit = tableLiteral();
+    if (engine == QLatin1String("postgres"))
+        return QStringLiteral("SELECT ")
+               + joinedFields(engine, {QStringLiteral("a.attname"), QStringLiteral("cf.relname"),
+                                        QStringLiteral("af.attname")})
+               + QStringLiteral(" FROM pg_catalog.pg_constraint con "
+                                "JOIN pg_catalog.pg_class c ON c.oid = con.conrelid "
+                                "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+                                "JOIN pg_catalog.pg_class cf ON cf.oid = con.confrelid "
+                                "JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY AS cols(attnum, fattnum, ord) "
+                                "ON true "
+                                "JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = cols.attnum "
+                                "JOIN pg_catalog.pg_attribute af ON af.attrelid = cf.oid AND af.attnum = cols.fattnum "
+                                "WHERE con.contype = 'f' AND n.nspname = 'public' AND c.relname = ")
+               + lit + QStringLiteral(" ORDER BY con.conname, cols.ord");
+    if (engine == QLatin1String("mssql"))
+        return QStringLiteral("SELECT ")
+               + joinedFields(engine, {QStringLiteral("COL_NAME(fc.parent_object_id, fc.parent_column_id)"),
+                                        QStringLiteral("OBJECT_NAME(fc.referenced_object_id)"),
+                                        QStringLiteral("COL_NAME(fc.referenced_object_id, fc.referenced_column_id)")})
+               + QStringLiteral(" FROM sys.foreign_key_columns fc "
+                                "JOIN sys.tables t ON t.object_id = fc.parent_object_id WHERE t.name = ")
+               + lit + QStringLiteral(" ORDER BY fc.constraint_object_id, fc.constraint_column_id");
+    return QStringLiteral("SELECT ")
+           + joinedFields(engine, {QStringLiteral("column_name"), QStringLiteral("referenced_table_name"),
+                                   QStringLiteral("referenced_column_name")})
+           + QStringLiteral(" FROM information_schema.key_column_usage WHERE referenced_table_name IS NOT NULL "
+                            "AND table_name = ")
+           + lit
+           + QStringLiteral(" AND table_schema = (SELECT MIN(table_schema) FROM information_schema.tables "
+                            "WHERE table_name = ")
+           + lit + QStringLiteral(" AND table_schema NOT IN ") + schemaNotIn()
+           + QStringLiteral(") ORDER BY constraint_name, ordinal_position");
+}
+
+void Backend::startCount() {
+    const int generation = ++m_countGeneration;
+    startSide(m_countProc, countSql(), [this, generation](const QString &text, bool ok) {
+        if (generation != m_countGeneration || !ok)
+            return;
+        applyCount(text);
+    });
+}
+
+void Backend::startSchema() {
+    const int generation = ++m_schemaGeneration;
+    stopProcess(m_columnsProc);
+    stopProcess(m_indexesProc);
+    stopProcess(m_keysProc);
+    if (!sqlEngine(selectedId()) || selectedId() == QLatin1String("redis") || selectedId() == QLatin1String("mongodb"))
+        return;
+    startSide(m_columnsProc, columnsSql(), [this, generation](const QString &text, bool ok) {
+        if (generation != m_schemaGeneration || !ok)
+            return;
+        applySchemaColumns(text);
+    });
+    startSide(m_indexesProc, indexesSql(), [this, generation](const QString &text, bool ok) {
+        if (generation != m_schemaGeneration || !ok)
+            return;
+        applySchemaIndexes(text);
+    });
+    startSide(m_keysProc, keysSql(), [this, generation](const QString &text, bool ok) {
+        if (generation != m_schemaGeneration || !ok)
+            return;
+        applySchemaKeys(text);
+    });
+}
+
+void Backend::applyCount(const QString &text) {
+    const int total = parseCount(text);
+    if (total < 0)
+        return;
+    const int last = total == 0 ? 0 : (total - 1) / kPageSize;
+    const bool pageChanged = m_page > last;
+    const bool totalChanged = m_totalRows != total;
+    m_totalRows = total;
+    if (pageChanged)
+        m_page = last;
+    if (pageChanged || totalChanged)
+        emit browseChanged();
+    if (pageChanged)
+        reloadBrowse(false);
+}
+
+void Backend::applySchemaColumns(const QString &text) {
+    QVariantList columns;
+    for (const QStringList &fields : splitSep(text)) {
+        if (fields.size() < 3 || fields.at(0).isEmpty())
+            continue;
+        QVariantMap column;
+        column.insert(QStringLiteral("name"), fields.at(0));
+        column.insert(QStringLiteral("type"), fields.at(1));
+        column.insert(QStringLiteral("nullable"), truthy(fields.at(2)));
+        columns << column;
+    }
+    m_schemaColumns = columns;
+    emit schemaChanged();
+    // The first page went out with no WHERE, because the types were not known
+    // yet. Now they are, and a filter waiting on them has to be applied.
+    if (!m_filter.isEmpty() && !filterClause().isEmpty() && m_stop != Stop::Cancelled)
+        reloadBrowse(true);
+}
+
+void Backend::applySchemaIndexes(const QString &text) {
+    m_schemaIndexes = groupIndexes(splitSep(text));
+    emit schemaChanged();
+}
+
+void Backend::applySchemaKeys(const QString &text) {
+    QVariantList keys;
+    for (const QStringList &fields : splitSep(text)) {
+        if (fields.size() < 3 || fields.at(0).isEmpty())
+            continue;
+        QVariantMap key;
+        key.insert(QStringLiteral("column"), fields.at(0));
+        key.insert(QStringLiteral("refTable"), fields.at(1));
+        key.insert(QStringLiteral("refColumn"), fields.at(2));
+        keys << key;
+    }
+    m_schemaKeys = keys;
+    emit schemaChanged();
+}
+
+bool Backend::plainCommand(const Slot &slot, const QString &query, QStringList *args, QProcessEnvironment *env) const {
+    const Database &database = slot.spec;
+    *env = QProcessEnvironment::systemEnvironment();
+    env->insert(QStringLiteral("HOME"), m_scratch.path());
+    if (database.id == QLatin1String("postgres")) {
+        *args = {QStringLiteral("-X"),
+                 QStringLiteral("-h"),
+                 database.host,
+                 QStringLiteral("-p"),
+                 QString::number(database.port),
+                 QStringLiteral("-U"),
+                 database.user,
+                 QStringLiteral("-d"),
+                 database.database,
+                 QStringLiteral("-w"),
+                 QStringLiteral("-t"),
+                 QStringLiteral("-A"),
+                 QStringLiteral("-v"),
+                 QStringLiteral("ON_ERROR_STOP=1"),
+                 QStringLiteral("-c"),
+                 query};
+        env->insert(QStringLiteral("PGCONNECT_TIMEOUT"), QStringLiteral("5"));
+        env->insert(QStringLiteral("PSQL_HISTORY"), QStringLiteral("/dev/null"));
+        return true;
+    }
+    if (database.id == QLatin1String("mysql") || database.id == QLatin1String("mariadb")) {
+        *args = {QStringLiteral("--protocol=TCP"),
+                 QStringLiteral("-h"),
+                 database.host,
+                 QStringLiteral("-P"),
+                 QString::number(database.port),
+                 QStringLiteral("-u"),
+                 database.user,
+                 QStringLiteral("--skip-password"),
+                 QStringLiteral("--connect-timeout=5"),
+                 QStringLiteral("--default-character-set=utf8mb4"),
+                 QStringLiteral("-N"),
+                 QStringLiteral("-B"),
+                 QStringLiteral("-e"),
+                 query};
+        env->insert(QStringLiteral("MYSQL_HISTFILE"), QStringLiteral("/dev/null"));
+        return true;
+    }
+    if (database.id == QLatin1String("mssql")) {
+        *args = {QStringLiteral("-S"),
+                 database.host + QLatin1Char(',') + QString::number(database.port),
+                 QStringLiteral("-U"),
+                 database.user,
+                 QStringLiteral("-C"),
+                 QStringLiteral("-d"),
+                 database.database,
+                 QStringLiteral("-b"),
+                 QStringLiteral("-W"),
+                 QStringLiteral("-h-1"),
+                 QStringLiteral("-Q"),
+                 query};
+        env->insert(QStringLiteral("SQLCMDPASSWORD"), database.password);
+        return true;
+    }
+    return false;
+}
+
+bool Backend::explainCommand(const Slot &slot, const QString &query, QStringList *args, QProcessEnvironment *env) const {
+    const Database &database = slot.spec;
+    *env = QProcessEnvironment::systemEnvironment();
+    env->insert(QStringLiteral("HOME"), m_scratch.path());
+    if (database.id == QLatin1String("postgres")) {
+        *args = {QStringLiteral("-X"),
+                 QStringLiteral("-h"),
+                 database.host,
+                 QStringLiteral("-p"),
+                 QString::number(database.port),
+                 QStringLiteral("-U"),
+                 database.user,
+                 QStringLiteral("-d"),
+                 database.database,
+                 QStringLiteral("-w"),
+                 QStringLiteral("-c"),
+                 query};
+        env->insert(QStringLiteral("PGCONNECT_TIMEOUT"), QStringLiteral("5"));
+        env->insert(QStringLiteral("PSQL_HISTORY"), QStringLiteral("/dev/null"));
+        return true;
+    }
+    if (database.id == QLatin1String("mysql") || database.id == QLatin1String("mariadb")) {
+        *args = {QStringLiteral("--protocol=TCP"),
+                 QStringLiteral("-h"),
+                 database.host,
+                 QStringLiteral("-P"),
+                 QString::number(database.port),
+                 QStringLiteral("-u"),
+                 database.user,
+                 QStringLiteral("--skip-password"),
+                 QStringLiteral("--connect-timeout=5"),
+                 QStringLiteral("--batch"),
+                 QStringLiteral("--default-character-set=utf8mb4"),
+                 QStringLiteral("-e"),
+                 query};
+        env->insert(QStringLiteral("MYSQL_HISTFILE"), QStringLiteral("/dev/null"));
+        return true;
+    }
+    return false;
+}
+
+void Backend::stopProcess(QProcess *&process) {
+    if (!process)
+        return;
+    process->disconnect(this);
+    if (process->state() != QProcess::NotRunning)
+        process->kill();
+    process->deleteLater();
+    process = nullptr;
+}
+
+void Backend::forget(QProcess *process) {
+    if (m_countProc == process)
+        m_countProc = nullptr;
+    if (m_columnsProc == process)
+        m_columnsProc = nullptr;
+    if (m_indexesProc == process)
+        m_indexesProc = nullptr;
+    if (m_keysProc == process)
+        m_keysProc = nullptr;
+    if (m_explainProc == process)
+        m_explainProc = nullptr;
+}
+
+void Backend::startSide(QProcess *&slot, const QString &query, const std::function<void(const QString &, bool)> &done) {
+    stopProcess(slot);
+    if (m_demo || m_slots.isEmpty() || query.isEmpty() || current().clientPath.isEmpty())
+        return;
+    QStringList args;
+    QProcessEnvironment env;
+    if (!plainCommand(current(), query, &args, &env))
+        return;
+    auto *process = new QProcess(this);
+    slot = process;
+    process->setProgram(current().clientPath);
+    process->setArguments(args);
+    process->setProcessEnvironment(env);
+    process->setWorkingDirectory(m_scratch.path());
+    process->setProcessChannelMode(QProcess::SeparateChannels);
+    // Count and schema must not share the query process: its exit fills the grid.
+    connect(process, &QProcess::readyReadStandardOutput, process, [process] {
+        QByteArray out = process->property("out").toByteArray();
+        out += process->readAllStandardOutput();
+        if (out.size() > kMaxOut) {
+            out.truncate(kMaxOut);
+            process->setProperty("timedOut", true);
+            process->kill();
+        }
+        process->setProperty("out", out);
+    });
+    auto *timer = new QTimer(process);
+    timer->setSingleShot(true);
+    connect(timer, &QTimer::timeout, process, [process] {
+        process->setProperty("timedOut", true);
+        process->kill();
+    });
+    connect(process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this, process, done](int code, QProcess::ExitStatus status) {
+                QByteArray out = process->property("out").toByteArray();
+                out += process->readAllStandardOutput();
+                const bool ok = code == 0 && status == QProcess::NormalExit && !process->property("timedOut").toBool();
+                done(QString::fromUtf8(out), ok);
+                forget(process);
+                process->deleteLater();
+            });
+    connect(process, &QProcess::errorOccurred, this, [this, process, done](QProcess::ProcessError error) {
+        if (error != QProcess::FailedToStart)
+            return;
+        done({}, false);
+        forget(process);
+        process->deleteLater();
+    });
+    timer->start(30000);
+    process->start();
+}
+
+void Backend::explain() {
+    if (m_slots.isEmpty())
+        return;
+    const QString id = selectedId();
+    if (!explainEngine(id)) {
+        ++m_explainGeneration;
+        stopProcess(m_explainProc);
+        m_explaining = false;
+        m_explainUnavailable = true;
+        m_explainText = tr("Explain is only available for SQL.");
+        emit explainChanged();
+        return;
+    }
+    m_explainUnavailable = false;
+    // Demo, and an explain with nothing to explain, must not start a client.
+    if (m_demo || m_lastQuery.trimmed().isEmpty()) {
+        ++m_explainGeneration;
+        stopProcess(m_explainProc);
+        if (m_explaining) {
+            m_explaining = false;
+            emit explainChanged();
+        }
+        return;
+    }
+    const QString statement = firstStatement(m_lastQuery);
+    if (statement.isEmpty()) {
+        m_explaining = false;
+        emit explainChanged();
+        return;
+    }
+    // EXPLAIN, not EXPLAIN ANALYZE: analyze would run the statement.
+    startExplain(QStringLiteral("EXPLAIN ") + statement);
+}
+
+void Backend::startExplain(const QString &query) {
+    ++m_explainGeneration;
+    stopProcess(m_explainProc);
+    const int generation = m_explainGeneration;
+    if (m_slots.isEmpty() || !current().ready || current().clientPath.isEmpty()) {
+        m_explaining = false;
+        m_explainText = m_slots.isEmpty() ? QString() : current().detail;
+        emit explainChanged();
+        return;
+    }
+    QStringList args;
+    QProcessEnvironment env;
+    if (!explainCommand(current(), query, &args, &env)) {
+        m_explaining = false;
+        emit explainChanged();
+        return;
+    }
+    auto *process = new QProcess(this);
+    m_explainProc = process;
+    process->setProgram(current().clientPath);
+    process->setArguments(args);
+    process->setProcessEnvironment(env);
+    process->setWorkingDirectory(m_scratch.path());
+    process->setProcessChannelMode(QProcess::SeparateChannels);
+    connect(process, &QProcess::readyReadStandardOutput, process, [process] {
+        QByteArray out = process->property("out").toByteArray();
+        out += process->readAllStandardOutput();
+        if (out.size() > kMaxOut) {
+            out.truncate(kMaxOut);
+            process->kill();
+        }
+        process->setProperty("out", out);
+    });
+    connect(process, &QProcess::readyReadStandardError, process, [process] {
+        QByteArray err = process->property("err").toByteArray();
+        err += process->readAllStandardError();
+        if (err.size() > kMaxErr)
+            err.truncate(kMaxErr);
+        process->setProperty("err", err);
+    });
+    auto *timer = new QTimer(process);
+    timer->setSingleShot(true);
+    connect(timer, &QTimer::timeout, process, [process] {
+        process->setProperty("timedOut", true);
+        process->kill();
+    });
+    connect(process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this, process, generation](int code, QProcess::ExitStatus status) {
+                if (generation != m_explainGeneration)
+                    return;
+                QByteArray out = process->property("out").toByteArray();
+                QByteArray err = process->property("err").toByteArray();
+                out += process->readAllStandardOutput();
+                err += process->readAllStandardError();
+                m_explaining = false;
+                if (process->property("timedOut").toBool())
+                    m_explainText = tr("The query took too long.");
+                else if (code != 0 || status != QProcess::NormalExit)
+                    m_explainText = QString::fromUtf8(err).trimmed().isEmpty() ? QString::fromUtf8(out).trimmed()
+                                                                                : QString::fromUtf8(err).trimmed();
+                else
+                    m_explainText = QString::fromUtf8(out).trimmed();
+                emit explainChanged();
+                forget(process);
+                process->deleteLater();
+            });
+    connect(process, &QProcess::errorOccurred, this, [this, process, generation](QProcess::ProcessError error) {
+        if (generation != m_explainGeneration || error != QProcess::FailedToStart)
+            return;
+        m_explaining = false;
+        m_explainText = process->errorString();
+        emit explainChanged();
+        forget(process);
+        process->deleteLater();
+    });
+    m_explaining = true;
+    m_explainText.clear();
+    emit explainChanged();
+    timer->start(30000);
+    process->start();
+}
+
+bool Backend::cell(int row, int column, QString *text) const {
+    if (row < 0 || column < 0 || row >= m_rows.size())
+        return false;
+    const QVariantList cells = m_rows.at(row).toList();
+    if (column >= cells.size() && column >= m_columns.size())
+        return false;
+    if (text)
+        *text = column < cells.size() ? cells.at(column).toString() : QString();
+    return true;
+}
+
+void Backend::setClipboard(const QString &text) const {
+    if (QClipboard *clipboard = QGuiApplication::clipboard())
+        clipboard->setText(text);
+}
+
+void Backend::copyCell(int row, int column) {
+    QString text;
+    if (!cell(row, column, &text))
+        return;
+    setClipboard(text);
+}
+
+void Backend::copyRow(int row) {
+    if (row < 0 || row >= m_rows.size())
+        return;
+    const QVariantList cells = m_rows.at(row).toList();
+    QStringList fields;
+    const int width = qMax(m_columns.size(), cells.size());
+    for (int i = 0; i < width; ++i)
+        fields << csvField(i < cells.size() ? cells.at(i).toString() : QString());
+    setClipboard(fields.join(QLatin1Char(',')));
+}
+
+void Backend::copyResult(const QString &format) {
+    if (format == QLatin1String("csv"))
+        setClipboard(resultCsv());
+    else if (format == QLatin1String("json"))
+        setClipboard(resultJson());
+}
+
+QString Backend::resultCsv() const {
+    if (m_columns.isEmpty() && m_rows.isEmpty())
+        return {};
+    QStringList lines;
+    if (!m_columns.isEmpty()) {
+        QStringList header;
+        for (const QString &column : m_columns)
+            header << csvField(column);
+        lines << header.join(QLatin1Char(','));
+    }
+    for (const QVariant &rowVar : m_rows) {
+        const QVariantList cells = rowVar.toList();
+        QStringList fields;
+        const int width = qMax(m_columns.size(), cells.size());
+        for (int i = 0; i < width; ++i)
+            fields << csvField(i < cells.size() ? cells.at(i).toString() : QString());
+        lines << fields.join(QLatin1Char(','));
+    }
+    return lines.join(QLatin1Char('\n'));
+}
+
+QString Backend::resultJson() const {
+    QJsonArray array;
+    for (const QVariant &rowVar : m_rows) {
+        const QVariantList cells = rowVar.toList();
+        QJsonObject object;
+        for (int i = 0; i < m_columns.size(); ++i)
+            object.insert(m_columns.at(i), i < cells.size() ? cells.at(i).toString() : QString());
+        array.append(object);
+    }
+    return QString::fromUtf8(QJsonDocument(array).toJson(QJsonDocument::Compact));
 }

@@ -1,5 +1,8 @@
+#include <QClipboard>
 #include <QDir>
 #include <QFile>
+#include <QGuiApplication>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalServer>
@@ -101,6 +104,78 @@ Database database(const QString &id, int port, const QStringList &clients, const
 
 QString role(const Backend &backend, int row, int which) {
     return backend.data(backend.index(row), which).toString();
+}
+
+struct Invocation {
+    QString program;
+    QStringList args;
+    QString query;
+};
+
+// One client invocation, argv split on NULs the way runParsesCsvWithoutAShell records it.
+QList<Invocation> invocations(const QString &path) {
+    QList<Invocation> all;
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        return all;
+    for (const QByteArray &record : file.readAll().split('\n')) {
+        if (record.isEmpty())
+            continue;
+        QStringList args;
+        for (const QByteArray &part : record.split('\0'))
+            if (!part.isEmpty())
+                args << QString::fromUtf8(part);
+        if (args.isEmpty())
+            continue;
+        Invocation invocation;
+        invocation.program = args.takeFirst();
+        invocation.args = args;
+        for (int i = 0; i < args.size(); ++i) {
+            const QString &arg = args.at(i);
+            if ((arg == "-c" || arg == "-e" || arg == "-Q" || arg == "--eval") && i + 1 < args.size())
+                invocation.query = args.at(i + 1);
+        }
+        all << invocation;
+    }
+    return all;
+}
+
+QString waitForQuery(const QString &log, const QString &expected) {
+    const bool found = QTest::qWaitFor(
+        [&] {
+            for (const Invocation &invocation : invocations(log))
+                if (invocation.query == expected)
+                    return true;
+            return false;
+        },
+        5000);
+    if (found)
+        return {};
+    QStringList got;
+    for (const Invocation &invocation : invocations(log))
+        if (!invocation.query.isEmpty())
+            got << invocation.query;
+    return QString("missing:\n%1\n\ngot:\n%2").arg(expected, got.join("\n---\n"));
+}
+
+QString shellOrPassword(const QString &log) {
+    QFile file(log);
+    if (!file.open(QIODevice::ReadOnly))
+        return QString("no log");
+    const QString text = QString::fromUtf8(file.readAll());
+    if (text.contains("sh -c") || text.contains("@dmin123"))
+        return text;
+    for (const Invocation &invocation : invocations(log)) {
+        const QString base = QFileInfo(invocation.program).fileName();
+        if (base == "sh" || base == "bash" || base == "dash")
+            return invocation.program;
+    }
+    return {};
+}
+
+QString loggingClient(const QString &directory, const QString &name, const QString &log, const QString &body) {
+    return script(directory, name,
+                  "printf '%s\\0' \"$0\" \"$@\" >> '" + log + "'\nprintf '\\n' >> '" + log + "'\n" + body);
 }
 
 QJsonObject readCatalog(const QString &path) {
@@ -733,6 +808,386 @@ private slots:
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);
+    }
+
+    void quotedIdentifierCannotRunSql() {
+        // films"; DROP TABLE films;-- has to be one quoted identifier. A shell,
+        // or a second statement, would make the DROP executable.
+        QTemporaryDir dir;
+        const QString name = QStringLiteral("films\"; DROP TABLE films;--");
+
+        const QString pgLog = dir.filePath("pg.log");
+        loggingClient(dir.path(), "psql", pgLog, "printf 'title\\n'\n");
+        QTcpServer postgres;
+        QVERIFY(postgres.listen(QHostAddress::LocalHost));
+        Backend pg({database("postgres", postgres.serverPort(), {"psql"}, "postgresql-libs")}, dir.path());
+        QTRY_VERIFY(pg.selectedReady());
+        pg.openTable(name);
+        const QString pgSql = QStringLiteral("SELECT * FROM \"films\"\"; DROP TABLE films;--\" LIMIT 100 OFFSET 0");
+        QVERIFY2(waitForQuery(pgLog, pgSql).isEmpty(), qPrintable(waitForQuery(pgLog, pgSql)));
+        QVERIFY2(shellOrPassword(pgLog).isEmpty(), qPrintable(shellOrPassword(pgLog)));
+
+        const QString quotedName = QStringLiteral("films'; DROP TABLE films;--");
+        pg.openTable(quotedName);
+        const QString quotedSql = QStringLiteral("SELECT * FROM \"films'; DROP TABLE films;--\" LIMIT 100 OFFSET 0");
+        QVERIFY2(waitForQuery(pgLog, quotedSql).isEmpty(), qPrintable(waitForQuery(pgLog, quotedSql)));
+        bool literal = false;
+        const bool sawLiteral = QTest::qWaitFor(
+            [&] {
+                for (const Invocation &invocation : invocations(pgLog))
+                    if (invocation.query.contains("table_name = 'films''; DROP TABLE films;--'"))
+                        literal = true;
+                return literal;
+            },
+            5000);
+        QVERIFY2(sawLiteral, "schema query did not keep the table name inside a string literal");
+
+        const QString myLog = dir.filePath("my.log");
+        loggingClient(dir.path(), "mysql", myLog, "printf 'ok\\n'\n");
+        QTcpServer mysql;
+        QVERIFY(mysql.listen(QHostAddress::LocalHost));
+        Backend my({database("mysql", mysql.serverPort(), {"mysql"}, "mariadb-clients")}, dir.path());
+        QTRY_VERIFY(my.selectedReady());
+        my.openTable(QStringLiteral("films`; DROP TABLE films;--"));
+        const QString mySql = QStringLiteral("SELECT * FROM `films``; DROP TABLE films;--` LIMIT 100 OFFSET 0");
+        QVERIFY2(waitForQuery(myLog, mySql).isEmpty(), qPrintable(waitForQuery(myLog, mySql)));
+        QVERIFY2(shellOrPassword(myLog).isEmpty(), qPrintable(shellOrPassword(myLog)));
+
+        const QString maLog = dir.filePath("ma.log");
+        loggingClient(dir.path(), "mariadb", maLog, "printf 'ok\\n'\n");
+        QTcpServer maria;
+        QVERIFY(maria.listen(QHostAddress::LocalHost));
+        Backend ma({database("mariadb", maria.serverPort(), {"mariadb"}, "mariadb-clients")}, dir.path());
+        QTRY_VERIFY(ma.selectedReady());
+        ma.openTable(QStringLiteral("films`; DROP TABLE films;--"));
+        QVERIFY2(waitForQuery(maLog, mySql).isEmpty(), qPrintable(waitForQuery(maLog, mySql)));
+
+        const QString msLog = dir.filePath("ms.log");
+        loggingClient(dir.path(), "sqlcmd", msLog, "printf 'ok\\n'\n");
+        QTcpServer mssql;
+        QVERIFY(mssql.listen(QHostAddress::LocalHost));
+        Backend ms({database("mssql", mssql.serverPort(), {"sqlcmd"}, "mssql-tools", true)}, dir.path());
+        QTRY_VERIFY(ms.selectedReady());
+        ms.openTable(name);
+        const QString msSql = QStringLiteral(
+            "SELECT * FROM [films\"; DROP TABLE films;--] ORDER BY (SELECT NULL) OFFSET 0 ROWS FETCH NEXT 100 ROWS ONLY");
+        QVERIFY2(waitForQuery(msLog, msSql).isEmpty(), qPrintable(waitForQuery(msLog, msSql)));
+        QVERIFY2(shellOrPassword(msLog).isEmpty(), qPrintable(shellOrPassword(msLog)));
+        ms.openTable(QStringLiteral("a]b"));
+        const QString bracket = QStringLiteral(
+            "SELECT * FROM [a]]b] ORDER BY (SELECT NULL) OFFSET 0 ROWS FETCH NEXT 100 ROWS ONLY");
+        QVERIFY2(waitForQuery(msLog, bracket).isEmpty(), qPrintable(waitForQuery(msLog, bracket)));
+    }
+
+    void sortIsQuotedInOrder() {
+        QTemporaryDir dir;
+        const QString log = dir.filePath("log");
+        loggingClient(dir.path(), "psql", log, "printf 'title,year\\nRashomon,1950\\n'\n");
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        Backend backend({database("postgres", server.serverPort(), {"psql"}, "postgresql-libs")}, dir.path());
+        QTRY_VERIFY(backend.selectedReady());
+        backend.openTable("films");
+        backend.toggleSort("title", false);
+        QCOMPARE(backend.sortColumns(), QStringList({"title"}));
+        QCOMPARE(backend.sortAscending().at(0).toBool(), true);
+        backend.toggleSort("title", false);
+        QCOMPARE(backend.sortAscending().at(0).toBool(), false);
+        backend.toggleSort("year", true);
+        QCOMPARE(backend.sortColumns(), QStringList({"title", "year"}));
+        QCOMPARE(backend.sortAscending().at(0).toBool(), false);
+        QCOMPARE(backend.sortAscending().at(1).toBool(), true);
+        backend.toggleSort("title", true);
+        QCOMPARE(backend.sortAscending().at(0).toBool(), true);
+        backend.toggleSort(QStringLiteral("year\"; DROP"), true);
+        QCOMPARE(backend.sortColumns(), QStringList({"title", "year", "year\"; DROP"}));
+        const QString expected = QStringLiteral(
+            "SELECT * FROM \"films\" ORDER BY \"title\" ASC, \"year\" ASC, \"year\"\"; DROP\" ASC LIMIT 100 OFFSET 0");
+        QVERIFY2(waitForQuery(log, expected).isEmpty(), qPrintable(waitForQuery(log, expected)));
+        QVERIFY2(shellOrPassword(log).isEmpty(), qPrintable(shellOrPassword(log)));
+    }
+
+    void filterWaitsForSchemaAndEscapes() {
+        QTemporaryDir dir;
+        const QString log = dir.filePath("log");
+        loggingClient(dir.path(), "psql", log,
+                      "query=\nprev=\n"
+                      "for arg in \"$@\"; do\n"
+                      "  if [ \"$prev\" = \"-c\" ]; then query=$arg; fi\n"
+                      "  prev=$arg\n"
+                      "done\n"
+                      "case \"$query\" in\n"
+                      "  *information_schema.columns*)\n"
+                      "    sleep 0.3\n"
+                      "    printf 'title<|>text<|>YES\\ndirector<|>text<|>NO\\nyear<|>integer<|>NO\\n' ;;\n"
+                      "  *pg_catalog.pg_index*)\n"
+                      "    printf 'films_pkey<|>1<|>title\\nfilms_year<|>0<|>year\\nfilms_year<|>0<|>director\\n' ;;\n"
+                      "  *pg_catalog.pg_constraint*)\n"
+                      "    printf 'director_id<|>directors<|>id\\n' ;;\n"
+                      "  *'COUNT(*)'*)\n"
+                      "    printf '250\\n' ;;\n"
+                      "  *pg_catalog.pg_class*)\n"
+                      "    printf 'films\\n' ;;\n"
+                      "  *)\n"
+                      "    printf 'title,year\\nRashomon,1950\\n' ;;\n"
+                      "esac\n");
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        Backend backend({database("postgres", server.serverPort(), {"psql"}, "postgresql-libs")}, dir.path());
+        QTRY_VERIFY(backend.selectedReady());
+        backend.setFilter(QStringLiteral("100%_!'"));
+        backend.openTable("films");
+        const QString plain = QStringLiteral("SELECT * FROM \"films\" LIMIT 100 OFFSET 0");
+        const QString filtered = QStringLiteral(
+            "SELECT * FROM \"films\" WHERE (\"title\" ILIKE '%100!%!_!!''%' ESCAPE '!' OR \"director\" ILIKE "
+            "'%100!%!_!!''%' ESCAPE '!') LIMIT 100 OFFSET 0");
+        QVERIFY2(waitForQuery(log, plain).isEmpty(), qPrintable(waitForQuery(log, plain)));
+        QVERIFY2(waitForQuery(log, filtered).isEmpty(), qPrintable(waitForQuery(log, filtered)));
+        QTRY_COMPARE(backend.columns(), QStringList({"title", "year"}));
+        QTRY_COMPARE(backend.schemaColumns().size(), 3);
+        QCOMPARE(backend.schemaColumns().at(0).toMap().value("name").toString(), QString("title"));
+        QCOMPARE(backend.schemaColumns().at(0).toMap().value("type").toString(), QString("text"));
+        QCOMPARE(backend.schemaColumns().at(0).toMap().value("nullable").toBool(), true);
+        QCOMPARE(backend.schemaColumns().at(1).toMap().value("nullable").toBool(), false);
+        QCOMPARE(backend.schemaColumns().at(2).toMap().value("type").toString(), QString("integer"));
+        QTRY_COMPARE(backend.schemaIndexes().size(), 2);
+        QCOMPARE(backend.schemaIndexes().at(0).toMap().value("name").toString(), QString("films_pkey"));
+        QCOMPARE(backend.schemaIndexes().at(0).toMap().value("unique").toBool(), true);
+        QCOMPARE(backend.schemaIndexes().at(1).toMap().value("columns").toList(),
+                 QVariantList({QString("year"), QString("director")}));
+        QTRY_COMPARE(backend.schemaKeys().size(), 1);
+        QCOMPARE(backend.schemaKeys().at(0).toMap().value("column").toString(), QString("director_id"));
+        QCOMPARE(backend.schemaKeys().at(0).toMap().value("refTable").toString(), QString("directors"));
+        QCOMPARE(backend.schemaKeys().at(0).toMap().value("refColumn").toString(), QString("id"));
+        QCOMPARE(backend.columns(), QStringList({"title", "year"}));
+        QCOMPARE(backend.rows().at(0).toStringList(), QStringList({"Rashomon", "1950"}));
+        QVERIFY2(shellOrPassword(log).isEmpty(), qPrintable(shellOrPassword(log)));
+
+        const QString myLog = dir.filePath("mysql.log");
+        loggingClient(dir.path(), "mysql", myLog,
+                      "query=\nprev=\n"
+                      "for arg in \"$@\"; do\n"
+                      "  if [ \"$prev\" = \"-e\" ]; then query=$arg; fi\n"
+                      "  prev=$arg\n"
+                      "done\n"
+                      "case \"$query\" in\n"
+                      "  *information_schema.columns*)\n"
+                      "    printf 'title<|>varchar<|>YES\\n' ;;\n"
+                      "  *'COUNT(*)'*)\n"
+                      "    printf '4\\n' ;;\n"
+                      "  *)\n"
+                      "    printf 'ok\\n' ;;\n"
+                      "esac\n");
+        QTcpServer mysql;
+        QVERIFY(mysql.listen(QHostAddress::LocalHost));
+        Backend my({database("mysql", mysql.serverPort(), {"mysql"}, "mariadb-clients")}, dir.path());
+        QTRY_VERIFY(my.selectedReady());
+        my.setFilter(QStringLiteral("100%_!'"));
+        my.openTable("films");
+        const QString mysqlFiltered = QStringLiteral(
+            "SELECT * FROM `films` WHERE (`title` LIKE '%100!%!_!!''%' ESCAPE '!') LIMIT 100 OFFSET 0");
+        QVERIFY2(waitForQuery(myLog, mysqlFiltered).isEmpty(), qPrintable(waitForQuery(myLog, mysqlFiltered)));
+        QVERIFY(!mysqlFiltered.contains("ILIKE"));
+    }
+
+    void pageClampsWhenTheCountIsKnown() {
+        QTemporaryDir dir;
+        const QString log = dir.filePath("log");
+        loggingClient(dir.path(), "psql", log,
+                      "case \"$*\" in\n"
+                      "  *'COUNT(*)'*) printf '250\\n' ;;\n"
+                      "  *) printf 'title\\nRashomon\\n' ;;\n"
+                      "esac\n");
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        Backend backend({database("postgres", server.serverPort(), {"psql"}, "postgresql-libs")}, dir.path());
+        QTRY_VERIFY(backend.selectedReady());
+        QCOMPARE(backend.pageSize(), 100);
+        QCOMPARE(backend.totalRows(), -1);
+        backend.openTable("films");
+        backend.setPage(-5);
+        QCOMPARE(backend.page(), 0);
+        QTRY_COMPARE(backend.totalRows(), 250);
+        backend.setPage(9);
+        QCOMPARE(backend.page(), 2);
+        const QString offset = QStringLiteral("SELECT * FROM \"films\" LIMIT 100 OFFSET 200");
+        QVERIFY2(waitForQuery(log, offset).isEmpty(), qPrintable(waitForQuery(log, offset)));
+        backend.setPage(1);
+        QCOMPARE(backend.page(), 1);
+        backend.setFilter("reed");
+        QCOMPARE(backend.page(), 0);
+        QCOMPARE(backend.filter(), QString("reed"));
+    }
+
+    void explainDoesNotRunTheStatement() {
+        QTemporaryDir dir;
+        const QString log = dir.filePath("log");
+        loggingClient(dir.path(), "psql", log,
+                      "query=\nprev=\n"
+                      "for arg in \"$@\"; do\n"
+                      "  if [ \"$prev\" = \"-c\" ]; then query=$arg; fi\n"
+                      "  prev=$arg\n"
+                      "done\n"
+                      "case \"$query\" in\n"
+                      "  EXPLAIN*)\n"
+                      "    sleep 1\n"
+                      "    printf 'Seq Scan on films\\n' ;;\n"
+                      "  *)\n"
+                      "    printf 'title,year\\nRashomon,1950\\n' ;;\n"
+                      "esac\n");
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        Backend backend({database("postgres", server.serverPort(), {"psql"}, "postgresql-libs")}, dir.path());
+        QTRY_VERIFY(backend.selectedReady());
+        backend.run("SELECT 1; DROP TABLE films");
+        QTRY_COMPARE(backend.columns(), QStringList({"title", "year"}));
+        const QVariantList rows = backend.rows();
+        backend.explain();
+        QTRY_VERIFY(backend.explaining());
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.explaining(), 5000);
+        QCOMPARE(backend.columns(), QStringList({"title", "year"}));
+        QCOMPARE(backend.rows(), rows);
+        QVERIFY(backend.explainText().contains("Seq Scan"));
+        QString explainQuery;
+        for (const Invocation &invocation : invocations(log))
+            if (invocation.query.startsWith("EXPLAIN"))
+                explainQuery = invocation.query;
+        QCOMPARE(explainQuery, QString("EXPLAIN SELECT 1"));
+        QVERIFY(!explainQuery.contains("ANALYZE"));
+        QVERIFY(!explainQuery.contains("DROP"));
+        QVERIFY2(shellOrPassword(log).isEmpty(), qPrintable(shellOrPassword(log)));
+    }
+
+    void explainIsOnlyForSql() {
+        QTemporaryDir dir;
+        const QString log = dir.filePath("log");
+        loggingClient(dir.path(), "redis-cli", log, "printf 'ok\\n'\n");
+        QTcpServer redis;
+        QVERIFY(redis.listen(QHostAddress::LocalHost));
+        Backend backend({database("redis", redis.serverPort(), {"redis-cli"}, "valkey")}, dir.path());
+        QTRY_VERIFY(backend.selectedReady());
+        QTRY_VERIFY(backend.tablesLoaded());
+        const int before = invocations(log).size();
+        backend.explain();
+        QCOMPARE(backend.explainText(), QString("Explain is only available for SQL."));
+        QVERIFY(!backend.explaining());
+        QTest::qWait(200);
+        QCOMPARE(invocations(log).size(), before);
+
+        loggingClient(dir.path(), "sqlcmd", log, "printf 'ok\\n'\n");
+        QTcpServer mssql;
+        QVERIFY(mssql.listen(QHostAddress::LocalHost));
+        Backend ms({database("mssql", mssql.serverPort(), {"sqlcmd"}, "mssql-tools", true)}, dir.path());
+        QTRY_VERIFY(ms.selectedReady());
+        QTRY_VERIFY(ms.tablesLoaded());
+        ms.run("SELECT 1; DROP TABLE films");
+        QTRY_VERIFY(!ms.running());
+        const int mssqlBefore = invocations(log).size();
+        ms.explain();
+        QCOMPARE(ms.explainText(), QString("Explain is only available for SQL."));
+        QTest::qWait(200);
+        QCOMPARE(invocations(log).size(), mssqlBefore);
+        QVERIFY(!ms.resultText().isEmpty() || !ms.error().isEmpty() || ms.columns().isEmpty());
+    }
+
+    void copyQuotesCsvAndBuildsJson() {
+        QTemporaryDir dir;
+        script(dir.path(), "psql",
+               "printf '%s\\n' 'name,note' '\"say \"\"hi\"\", pal\",plain'\n"
+               "printf '\"line\\nbreak\",x\\n'\n");
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        Backend backend({database("postgres", server.serverPort(), {"psql"}, "postgresql-libs")}, dir.path());
+        QTRY_VERIFY(backend.selectedReady());
+        backend.run("SELECT 1");
+        QTRY_COMPARE(backend.columns(), QStringList({"name", "note"}));
+        QCOMPARE(backend.rows().at(0).toStringList(), QStringList({"say \"hi\", pal", "plain"}));
+        QCOMPARE(backend.rows().at(1).toStringList(), QStringList({"line\nbreak", "x"}));
+        const QString csv = QStringLiteral("name,note\n\"say \"\"hi\"\", pal\",plain\n\"line\nbreak\",x");
+        QCOMPARE(backend.resultCsv(), csv);
+        const QJsonArray json = QJsonDocument::fromJson(backend.resultJson().toUtf8()).array();
+        QCOMPARE(json.size(), 2);
+        QCOMPARE(json.at(0).toObject().value("name").toString(), QString("say \"hi\", pal"));
+        QCOMPARE(json.at(0).toObject().value("note").toString(), QString("plain"));
+        QCOMPARE(json.at(1).toObject().value("name").toString(), QString("line\nbreak"));
+        QCOMPARE(json.at(1).toObject().value("note").toString(), QString("x"));
+
+        QClipboard *clipboard = QGuiApplication::clipboard();
+        QVERIFY(clipboard);
+        clipboard->setText("sentinel");
+        backend.copyCell(-1, 0);
+        backend.copyRow(-1);
+        backend.copyCell(0, 9);
+        backend.copyResult("xml");
+        QCOMPARE(clipboard->text(), QString("sentinel"));
+        backend.copyCell(0, 0);
+        QCOMPARE(clipboard->text(), QString("say \"hi\", pal"));
+        backend.copyRow(1);
+        QCOMPARE(clipboard->text(), QString("\"line\nbreak\",x"));
+        backend.copyResult("csv");
+        QCOMPARE(clipboard->text(), csv);
+        backend.copyResult("json");
+        QCOMPARE(clipboard->text(), backend.resultJson());
+    }
+
+    void mssqlBrowseParsesDelimitedRows() {
+        QTemporaryDir dir;
+        const QString sep(QChar(0x1f));
+        script(dir.path(), "sqlcmd",
+               "printf 'title" + sep + "year\\n-----" + sep + "----\\nRashomon" + sep + "1950\\n'\n");
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        Backend backend({database("mssql", server.serverPort(), {"sqlcmd"}, "mssql-tools", true)}, dir.path());
+        QTRY_VERIFY(backend.selectedReady());
+        backend.openTable("films");
+        QTRY_COMPARE(backend.columns(), QStringList({"title", "year"}));
+        QCOMPARE(backend.rows().at(0).toStringList(), QStringList({"Rashomon", "1950"}));
+        QVERIFY(backend.schemaColumns().isEmpty());
+    }
+
+    void redisOpenTableGetsTheKey() {
+        QTemporaryDir dir;
+        const QString stdin = dir.filePath("stdin");
+        script(dir.path(), "redis-cli", "cat > '" + stdin + "'\nprintf 'value\\n'\n");
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        Backend backend({database("redis", server.serverPort(), {"redis-cli"}, "valkey")}, dir.path());
+        QTRY_VERIFY(backend.selectedReady());
+        QTRY_VERIFY(backend.tablesLoaded());
+        backend.openTable("films");
+        QTRY_COMPARE(backend.resultText(), QString("value\n"));
+        QCOMPARE(backend.openTableName(), QString("films"));
+        QVERIFY(backend.schemaColumns().isEmpty());
+        QVERIFY(backend.schemaIndexes().isEmpty());
+        QVERIFY(backend.schemaKeys().isEmpty());
+        QFile in(stdin);
+        QVERIFY(in.open(QIODevice::ReadOnly));
+        QCOMPARE(QString::fromUtf8(in.readAll()), QString("GET films\n"));
+    }
+
+    void demoOpenTableDoesNotStartAClient() {
+        struct Guard {
+            Guard() { qputenv("ROWS_DEMO", "1"); }
+            ~Guard() { qunsetenv("ROWS_DEMO"); }
+        } guard;
+        Backend backend;
+        QCOMPARE(backend.rows().size(), 3);
+        QCOMPARE(backend.columns(), QStringList({"title", "year", "director"}));
+        backend.openTable(QStringLiteral("films\"; DROP TABLE films;--"));
+        QCOMPARE(backend.openTableName(), QString("films\"; DROP TABLE films;--"));
+        QCOMPARE(backend.rows().size(), 3);
+        backend.setFilter("reed");
+        backend.setPage(4);
+        backend.toggleSort("title", false);
+        backend.explain();
+        QTest::qWait(250);
+        QCOMPARE(backend.rows().size(), 3);
+        QCOMPARE(backend.columns(), QStringList({"title", "year", "director"}));
+        QVERIFY(!backend.running());
+        QVERIFY(!backend.explaining());
+        QCOMPARE(backend.error(), QString());
+        backend.copyCell(0, 0);
+        QCOMPARE(QGuiApplication::clipboard()->text(), QString("The Third Man"));
     }
 };
 

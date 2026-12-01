@@ -2,10 +2,13 @@
 
 #include <QAbstractListModel>
 #include <QProcess>
+#include <QProcessEnvironment>
 #include <QTemporaryDir>
 #include <QTcpSocket>
 #include <QTimer>
 #include <QVariantList>
+
+#include <functional>
 
 // One of the six databases `omarchy install docker dbs` can start. The names,
 // ports, and development logins are that installer's, not something the user
@@ -52,6 +55,21 @@ class Backend : public QAbstractListModel {
     Q_PROPERTY(QString error READ error NOTIFY resultChanged)
     Q_PROPERTY(bool truncated READ truncated NOTIFY resultChanged)
     Q_PROPERTY(bool done READ done NOTIFY resultChanged)
+    // A table opened from the side list, paged on the server. page is 0-based.
+    // totalRows stays -1 until a count query reports it. sortAscending matches
+    // sortColumns one for one.
+    Q_PROPERTY(QString openTableName READ openTableName NOTIFY browseChanged)
+    Q_PROPERTY(int page READ page NOTIFY browseChanged)
+    Q_PROPERTY(int pageSize READ pageSize CONSTANT)
+    Q_PROPERTY(int totalRows READ totalRows NOTIFY browseChanged)
+    Q_PROPERTY(QString filter READ filter NOTIFY browseChanged)
+    Q_PROPERTY(QStringList sortColumns READ sortColumns NOTIFY browseChanged)
+    Q_PROPERTY(QVariantList sortAscending READ sortAscending NOTIFY browseChanged)
+    Q_PROPERTY(QVariantList schemaColumns READ schemaColumns NOTIFY schemaChanged)
+    Q_PROPERTY(QVariantList schemaIndexes READ schemaIndexes NOTIFY schemaChanged)
+    Q_PROPERTY(QVariantList schemaKeys READ schemaKeys NOTIFY schemaChanged)
+    Q_PROPERTY(QString explainText READ explainText NOTIFY explainChanged)
+    Q_PROPERTY(bool explaining READ explaining NOTIFY explainChanged)
 
 public:
     enum Role {
@@ -103,11 +121,34 @@ public:
     bool truncated() const { return m_truncated; }
     bool done() const { return m_done; }
 
+    QString openTableName() const { return m_openTableName; }
+    int page() const { return m_page; }
+    int pageSize() const { return kPageSize; }
+    int totalRows() const { return m_totalRows; }
+    QString filter() const { return m_filter; }
+    QStringList sortColumns() const { return m_sortColumns; }
+    QVariantList sortAscending() const { return m_sortAscending; }
+    QVariantList schemaColumns() const { return m_schemaColumns; }
+    QVariantList schemaIndexes() const { return m_schemaIndexes; }
+    QVariantList schemaKeys() const { return m_schemaKeys; }
+    QString explainText() const { return m_explainText; }
+    bool explaining() const { return m_explaining; }
+
     Q_INVOKABLE int count() const { return m_slots.size(); }
     Q_INVOKABLE void refresh();
     Q_INVOKABLE void run(const QString &query);
     Q_INVOKABLE void cancel();
     Q_INVOKABLE void retranslate();
+    Q_INVOKABLE void openTable(const QString &name);
+    Q_INVOKABLE void setPage(int page);
+    Q_INVOKABLE void setFilter(const QString &filter);
+    Q_INVOKABLE void toggleSort(const QString &column, bool add);
+    Q_INVOKABLE void explain();
+    Q_INVOKABLE void copyCell(int row, int column);
+    Q_INVOKABLE void copyRow(int row);
+    Q_INVOKABLE void copyResult(const QString &format);
+    Q_INVOKABLE QString resultCsv() const;
+    Q_INVOKABLE QString resultJson() const;
 
 signals:
     void selectedChanged();
@@ -115,11 +156,15 @@ signals:
     void runningChanged();
     void resultChanged();
     void tablesChanged();
+    void browseChanged();
+    void schemaChanged();
+    void explainChanged();
 
 private:
     enum class Availability { Checking, Missing, Down, Other, Ready };
     enum class Stop { None, Truncated, TimedOut, Cancelled };
-    enum class Format { Text, Csv, Xml };
+    enum class Format { Text, Csv, Xml, Delimited };
+    static constexpr int kPageSize = 100;
     enum class Notice { None, Empty, Cancelled, Timeout, FailedStart, Failed, Status, Client };
 
     struct Slot {
@@ -144,7 +189,7 @@ private:
     void rebuild(int index);
     void notifyRow(int index);
     QString findClient(const Database &database) const;
-    void startQuery(const Slot &slot, const QString &query);
+    void startQuery(const Slot &slot, const QString &query, bool grid = false);
     void readOutput();
     void readErrors();
     void finishQuery(int code, QProcess::ExitStatus status);
@@ -153,10 +198,36 @@ private:
     void takeCsv(const QString &text);
     void takeXml(const QString &text);
     void takeText(const QString &text);
+    void takeDelimited(const QString &text);
     void showDemo();
     void loadCatalog();
     void finishCatalog(int generation, int code, QProcess::ExitStatus status);
     const Slot &current() const;
+    void resetBrowse();
+    void reloadBrowse(bool recount);
+    void startCount();
+    void startSchema();
+    void applyCount(const QString &text);
+    void applySchemaColumns(const QString &text);
+    void applySchemaIndexes(const QString &text);
+    void applySchemaKeys(const QString &text);
+    QString browseSql() const;
+    QString countSql() const;
+    QString columnsSql() const;
+    QString indexesSql() const;
+    QString keysSql() const;
+    QString filterClause() const;
+    QString orderClause() const;
+    QString limitClause() const;
+    QString tableLiteral() const;
+    bool plainCommand(const Slot &slot, const QString &query, QStringList *args, QProcessEnvironment *env) const;
+    bool explainCommand(const Slot &slot, const QString &query, QStringList *args, QProcessEnvironment *env) const;
+    void startSide(QProcess *&slot, const QString &query, const std::function<void(const QString &, bool)> &done);
+    void startExplain(const QString &query);
+    void stopProcess(QProcess *&process);
+    void forget(QProcess *process);
+    void setClipboard(const QString &text) const;
+    bool cell(int row, int column, QString *text) const;
 
     QVector<Slot> m_slots;
     QString m_clientDirectory;
@@ -170,7 +241,16 @@ private:
     bool m_queryOpen = false;
     QProcess *m_process = nullptr;
     QProcess *m_catalog = nullptr;
+    QProcess *m_countProc = nullptr;
+    QProcess *m_columnsProc = nullptr;
+    QProcess *m_indexesProc = nullptr;
+    QProcess *m_keysProc = nullptr;
+    QProcess *m_explainProc = nullptr;
     int m_catalogGeneration = 0;
+    int m_queryGeneration = 0;
+    int m_countGeneration = 0;
+    int m_schemaGeneration = 0;
+    int m_explainGeneration = 0;
     QStringList m_tables;
     bool m_tablesLoaded = false;
     QByteArray m_catalogOut;
@@ -190,4 +270,20 @@ private:
     Notice m_notice = Notice::None;
     bool m_truncated = false;
     bool m_done = false;
+
+    QString m_openTableName;
+    int m_page = 0;
+    int m_totalRows = -1;
+    QString m_filter;
+    QStringList m_sortColumns;
+    QVariantList m_sortAscending;
+    QVariantList m_schemaColumns;
+    QVariantList m_schemaIndexes;
+    QVariantList m_schemaKeys;
+    QString m_explainText;
+    bool m_explaining = false;
+    // The sentence for engines that cannot explain, so a language change can
+    // replace it without starting a client.
+    bool m_explainUnavailable = false;
+    QString m_lastQuery;
 };

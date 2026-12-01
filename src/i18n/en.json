@@ -13,6 +13,7 @@
   "Collections": "Collections",
   "Databases": "Databases",
   "Done.": "Done.",
+  "Explain is only available for SQL.": "Explain is only available for SQL.",
   "Keys": "Keys",
   "No client": "No client",
   "No collections yet.": "No collections yet.",
@@ -41,5 +42,19 @@
   "Showing the first part of a long result.": "Showing the first part of a long result.",
   "The query is empty.": "The query is empty.",
   "The query took too long.": "The query took too long.",
-  "Wrong engine": "Wrong engine"
+  "Wrong engine": "Wrong engine",
+  "%1 references %2.%3": "%1 references %2.%3",
+  "%1–%2 of %3": "%1–%2 of %3",
+  "CSV": "CSV",
+  "Copied.": "Copied.",
+  "Copy row": "Copy row",
+  "Explain": "Explain",
+  "Explain the query": "Explain the query",
+  "Explaining...": "Explaining...",
+  "Filter": "Filter",
+  "JSON": "JSON",
+  "Next": "Next",
+  "Page %1": "Page %1",
+  "Previous": "Previous",
+  "nullable": "nullable"
 }
