@@ -1,5 +1,8 @@
 #include "backend.h"
 
+#include "portalfilepicker.h"
+#include "resultwriter.h"
+
 #include <QClipboard>
 #include <QCoreApplication>
 #include <QDir>
@@ -439,9 +442,25 @@ QList<QStringList> splitCsv(const QString &text) {
         row << field;
         rows << row;
     }
-    while (!rows.isEmpty() && rows.last().size() == 1 && rows.last().first().isEmpty())
-        rows.removeLast();
     return rows;
+}
+
+QString ended(const QString &body) {
+    if (body.isEmpty() || body.endsWith(QLatin1Char('\n')))
+        return body;
+    return body + QLatin1Char('\n');
+}
+
+// A table name is a suggestion, not a path. Quotes, slashes and spaces cannot
+// walk the save dialog out of the home directory.
+QString saveFileName(const QString &table, bool json) {
+    QString base = table;
+    base.remove(QRegularExpression(QStringLiteral("[^A-Za-z0-9._-]")));
+    while (base.startsWith(QLatin1Char('.')))
+        base.remove(0, 1);
+    if (base.isEmpty())
+        base = QStringLiteral("result");
+    return base + (json ? QStringLiteral(".json") : QStringLiteral(".csv"));
 }
 
 } // namespace
@@ -475,6 +494,9 @@ void Backend::setup(const QVector<Database> &databases, const QString &clientDir
     });
     if (auto *app = QCoreApplication::instance())
         connect(app, &QCoreApplication::aboutToQuit, this, &Backend::cancel);
+    // The SQL depends on the open table and, once types arrive, on the filter.
+    connect(this, &Backend::browseChanged, this, [this] { publishTableQuery(); });
+    connect(this, &Backend::schemaChanged, this, [this] { publishTableQuery(); });
 
     // A query is not work that has to finish after the window closes: leaving
     // the client running would outlive the question the user asked.
@@ -560,9 +582,17 @@ QHash<int, QByteArray> Backend::roleNames() const {
 }
 
 void Backend::setSelected(int index) {
+    // Whoever asks, the window or a key, it is the user's choice from here on,
+    // and a database that comes up later must not take the selection away.
+    m_userPicked = true;
+    select(index);
+}
+
+void Backend::select(int index) {
     if (index < 0 || index >= m_slots.size() || index == m_selected)
         return;
     m_selected = index;
+    clearExplain();
     emit selectedChanged();
     emit selectionInfoChanged();
     // The open table belonged to the previous engine. Leaving its name would
@@ -647,6 +677,7 @@ void Backend::refresh() {
         return;
     ++m_generation;
     ++m_catalogGeneration;
+    m_quiet = false;
     m_tables.clear();
     m_tablesLoaded = false;
     emit tablesChanged();
@@ -657,6 +688,28 @@ void Backend::refresh() {
         notifyRow(i);
         probe(i);
     }
+}
+
+void Backend::recheck() {
+    // Coming back to the window asks again without blanking what is on screen:
+    // a status or a table list only changes if the answer did.
+    if (m_demo)
+        return;
+    ++m_generation;
+    m_quiet = true;
+    for (int i = 0; i < m_slots.size(); ++i)
+        probe(i);
+}
+
+void Backend::clearExplain() {
+    ++m_explainGeneration;
+    stopProcess(m_explainProc);
+    if (m_explainText.isEmpty() && !m_explaining && !m_explainUnavailable)
+        return;
+    m_explainText.clear();
+    m_explaining = false;
+    m_explainUnavailable = false;
+    emit explainChanged();
 }
 
 void Backend::stopProbe(Slot &slot) {
@@ -730,6 +783,7 @@ void Backend::finishProbe(int index, int generation, bool open, const QString &v
 
 void Backend::applyProbe(int index, bool open, const QString &version) {
     Slot &slot = m_slots[index];
+    const Availability before = slot.availability;
     if (slot.clientPath.isEmpty())
         slot.availability = Availability::Missing;
     else if (!open)
@@ -741,10 +795,31 @@ void Backend::applyProbe(int index, bool open, const QString &version) {
     } else {
         slot.availability = Availability::Ready;
     }
-    rebuild(index);
-    notifyRow(index);
+    const bool same = m_quiet && before == slot.availability;
+    if (!same) {
+        rebuild(index);
+        notifyRow(index);
+    }
     if (index == m_selected)
-        loadCatalog();
+        loadCatalog(same);
+    pickReady();
+}
+
+void Backend::pickReady() {
+    // Opening on a database that is not running, with one that is two rows
+    // down, makes the first thing the user reads an error. Until they choose,
+    // the selection goes to the first one that answered.
+    if (m_userPicked || m_slots.isEmpty() || current().ready)
+        return;
+    for (const Slot &slot : m_slots)
+        if (!slot.probeDone)
+            return;
+    for (int i = 0; i < m_slots.size(); ++i) {
+        if (m_slots.at(i).ready) {
+            select(i);
+            return;
+        }
+    }
 }
 
 void Backend::rebuild(int index) {
@@ -889,9 +964,15 @@ void Backend::run(const QString &query) {
     }
     m_error.clear();
     m_notice = Notice::None;
+    // A query the user wrote is not the open table. Leaving the table open
+    // would keep its name, its count and its pager over rows that are not its.
+    if (!m_openTableName.isEmpty() && text != tableQuery().trimmed())
+        resetBrowse();
+    clearExplain();
     emit resultChanged();
     m_lastQuery = text;
     startQuery(current(), text);
+    m_typed = m_process != nullptr;
 }
 
 void retire(QProcess *process);
@@ -993,6 +1074,7 @@ void Backend::startQuery(const Slot &slot, const QString &query, bool grid) {
     // A page change replaces the query in flight. The old client's exit must
     // not land in the grid, and we do not wait for it on this thread.
     const int generation = ++m_queryGeneration;
+    m_typed = false;
     if (m_process) {
         retire(m_process);
         m_process = nullptr;
@@ -1138,6 +1220,11 @@ void Backend::finishQuery(int code, QProcess::ExitStatus status) {
         m_process->deleteLater();
         m_process = nullptr;
     }
+    // A statement of the user's that returned no rows is the kind that makes
+    // or drops a table, and the list beside it should say so without being asked.
+    if (m_typed && m_error.isEmpty() && m_columns.isEmpty() && sqlEngine(selectedId()))
+        loadCatalog(true);
+    m_typed = false;
 }
 
 void Backend::takeCsv(const QString &text) {
@@ -1250,16 +1337,16 @@ void Backend::cancel() {
     m_process->kill();
 }
 
-void Backend::loadCatalog() {
+void Backend::loadCatalog(bool keep) {
     ++m_catalogGeneration;
-    if (m_catalog) {
-        m_catalog->disconnect();
-        m_catalog->kill();
-        m_catalog->deleteLater();
-        m_catalog = nullptr;
+    stopProcess(m_catalog);
+    // keep: the same database is still up, so its list stays on screen until
+    // the new one arrives, rather than blinking empty on every focus change.
+    keep = keep && m_tablesLoaded;
+    if (!keep) {
+        m_tables.clear();
+        m_tablesLoaded = false;
     }
-    m_tables.clear();
-    m_tablesLoaded = false;
     if (m_demo || m_slots.isEmpty() || !current().ready || current().clientPath.isEmpty()) {
         m_tablesLoaded = !m_demo && (m_slots.isEmpty() || !current().ready);
         emit tablesChanged();
@@ -1377,9 +1464,11 @@ void Backend::finishCatalog(int generation, int code, QProcess::ExitStatus statu
             names << name;
         }
     }
+    const bool changed = !m_tablesLoaded || m_tables != names;
     m_tables = names;
     m_tablesLoaded = true;
-    emit tablesChanged();
+    if (changed)
+        emit tablesChanged();
     if (m_catalog) {
         m_catalog->deleteLater();
         m_catalog = nullptr;
@@ -1395,14 +1484,40 @@ void Backend::showDemo() {
         rebuild(i);
     }
     m_selected = 1;
+    m_userPicked = true;
     m_resultId = QStringLiteral("postgres");
-    m_columns = {QStringLiteral("title"), QStringLiteral("year"), QStringLiteral("director")};
-    m_rows = {rowVariant({QStringLiteral("The Third Man"), QStringLiteral("1949"), QStringLiteral("Carol Reed")}),
-              rowVariant({QStringLiteral("Rashomon"), QStringLiteral("1950"), QStringLiteral("Akira Kurosawa")}),
-              rowVariant({QStringLiteral("PlayTime"), QStringLiteral("1967"), QStringLiteral("Jacques Tati")})};
-    m_draft = QStringLiteral("SELECT title, year, director FROM films");
-    m_tables = {QStringLiteral("films")};
+    m_columns = {QStringLiteral("id"), QStringLiteral("title"), QStringLiteral("year"), QStringLiteral("director"),
+                 QStringLiteral("minutes")};
+    m_rows = {rowVariant({QStringLiteral("1"), QStringLiteral("The Third Man"), QStringLiteral("1949"), QStringLiteral("Carol Reed"), QStringLiteral("104")}),
+              rowVariant({QStringLiteral("2"), QStringLiteral("Rashomon"), QStringLiteral("1950"), QStringLiteral("Akira Kurosawa"), QStringLiteral("88")}),
+              rowVariant({QStringLiteral("3"), QStringLiteral("Tokyo Story"), QStringLiteral("1953"), QStringLiteral("Yasujirō Ozu"), QStringLiteral("136")}),
+              rowVariant({QStringLiteral("4"), QStringLiteral("Rear Window"), QStringLiteral("1954"), QStringLiteral("Alfred Hitchcock"), QStringLiteral("112")}),
+              rowVariant({QStringLiteral("5"), QStringLiteral("Pather Panchali"), QStringLiteral("1955"), QStringLiteral("Satyajit Ray"), QStringLiteral("125")}),
+              rowVariant({QStringLiteral("6"), QStringLiteral("The Seventh Seal"), QStringLiteral("1957"), QStringLiteral("Ingmar Bergman"), QStringLiteral("96")}),
+              rowVariant({QStringLiteral("7"), QStringLiteral("The 400 Blows"), QStringLiteral("1959"), QStringLiteral("François Truffaut"), QStringLiteral("99")}),
+              rowVariant({QStringLiteral("8"), QStringLiteral("La Dolce Vita"), QStringLiteral("1960"), QStringLiteral("Federico Fellini"), QStringLiteral("174")}),
+              rowVariant({QStringLiteral("9"), QStringLiteral("Cléo from 5 to 7"), QStringLiteral("1962"), QStringLiteral("Agnès Varda"), QStringLiteral("90")}),
+              rowVariant({QStringLiteral("10"), QStringLiteral("PlayTime"), QStringLiteral("1967"), QStringLiteral("Jacques Tati"), QStringLiteral("124")}),
+              rowVariant({QStringLiteral("11"), QStringLiteral("Stalker"), QStringLiteral("1979"), QStringLiteral("Andrei Tarkovsky"), QStringLiteral("162")}),
+              rowVariant({QStringLiteral("12"), QStringLiteral("Babette's Feast"), QStringLiteral("1987"), QStringLiteral("Gabriel Axel"), QStringLiteral("103")})};
+    // The picture is of a table being browsed, so it has what a browse has:
+    // the table's name, its column types, an index, and a count.
+    m_openTableName = QStringLiteral("films");
+    m_totalRows = m_rows.size();
+    const auto column = [](const char *name, const char *type) {
+        return QVariantMap{{QStringLiteral("name"), QString::fromLatin1(name)},
+                           {QStringLiteral("type"), QString::fromLatin1(type)},
+                           {QStringLiteral("nullable"), false}};
+    };
+    m_schemaColumns = {column("id", "integer"), column("title", "text"), column("year", "integer"),
+                       column("director", "text"), column("minutes", "integer")};
+    m_schemaIndexes = {QVariantMap{{QStringLiteral("name"), QStringLiteral("films_pkey")},
+                                   {QStringLiteral("unique"), true},
+                                   {QStringLiteral("columns"), QVariantList{QStringLiteral("id")}}}};
+    m_tables = {QStringLiteral("actors"), QStringLiteral("directors"), QStringLiteral("films"),
+                QStringLiteral("screenings")};
     m_tablesLoaded = true;
+    m_publishedTableQuery = tableQuery();
     emit resultChanged();
     emit tablesChanged();
 }
@@ -1444,9 +1559,11 @@ void Backend::openTable(const QString &name) {
         }
         return;
     }
+    clearExplain();
     m_openTableName = name;
     m_page = 0;
     m_totalRows = -1;
+    m_filter.clear();
     m_sortColumns.clear();
     m_sortAscending.clear();
     const bool hadSchema = !m_schemaColumns.isEmpty() || !m_schemaIndexes.isEmpty() || !m_schemaKeys.isEmpty();
@@ -1509,8 +1626,14 @@ void Backend::setPage(int page) {
     reloadBrowse(false);
 }
 
+bool Backend::browsing() const {
+    return !m_openTableName.isEmpty() && !m_slots.isEmpty() && sqlEngine(selectedId());
+}
+
 void Backend::setFilter(const QString &filter) {
-    if (filter == m_filter)
+    // Filtering and sorting are SQL the app writes for an open table. Over a
+    // typed query, or a Redis key, there is nothing for them to rewrite.
+    if (filter == m_filter || (!browsing() && !filter.isEmpty()))
         return;
     m_filter = filter;
     m_page = 0;
@@ -1519,7 +1642,7 @@ void Backend::setFilter(const QString &filter) {
 }
 
 void Backend::toggleSort(const QString &column, bool add) {
-    if (column.isEmpty())
+    if (column.isEmpty() || !browsing())
         return;
     const int existing = m_sortColumns.indexOf(column);
     if (!add) {
@@ -1585,8 +1708,17 @@ QString Backend::filterClause() const {
         const QVariantMap column = columnVar.toMap();
         if (!textish(column.value(QStringLiteral("type")).toString()))
             continue;
-        parts << quoteIdent(engine, column.value(QStringLiteral("name")).toString()) + QLatin1Char(' ') + op
-                     + QLatin1Char(' ') + pattern + QStringLiteral(" ESCAPE '!'");
+        const QString type = column.value(QStringLiteral("type")).toString().trimmed().toLower();
+        QString operand = quoteIdent(engine, column.value(QStringLiteral("name")).toString());
+        // jsonb, uuid and xml read as text but have no LIKE of their own, and
+        // one such column would fail the whole WHERE. They are compared as text.
+        const bool plain = type.contains(QLatin1String("char")) || type.contains(QLatin1String("text"))
+                           || type == QLatin1String("name");
+        if (!plain && engine == QLatin1String("postgres"))
+            operand = QStringLiteral("CAST(") + operand + QStringLiteral(" AS text)");
+        else if (!plain && engine == QLatin1String("mssql"))
+            operand = QStringLiteral("CAST(") + operand + QStringLiteral(" AS nvarchar(max))");
+        parts << operand + QLatin1Char(' ') + op + QLatin1Char(' ') + pattern + QStringLiteral(" ESCAPE '!'");
     }
     if (parts.isEmpty())
         return {};
@@ -1620,6 +1752,26 @@ QString Backend::limitClause() const {
 QString Backend::browseSql() const {
     return QStringLiteral("SELECT * FROM ") + quoteIdent(selectedId(), m_openTableName) + filterClause() + orderClause()
            + limitClause();
+}
+
+QString Backend::tableQuery() const {
+    if (m_openTableName.isEmpty() || m_slots.isEmpty())
+        return {};
+    const QString id = selectedId();
+    // Redis and MongoDB are not tables. Show the command that was actually sent.
+    if (id == QLatin1String("redis") || id == QLatin1String("mongodb"))
+        return previewQuery(m_openTableName);
+    if (!sqlEngine(id))
+        return {};
+    return browseSql();
+}
+
+void Backend::publishTableQuery() {
+    const QString next = tableQuery();
+    if (next == m_publishedTableQuery)
+        return;
+    m_publishedTableQuery = next;
+    emit tableQueryChanged();
 }
 
 QString Backend::countSql() const {
@@ -1885,6 +2037,10 @@ bool Backend::explainCommand(const Slot &slot, const QString &query, QStringList
                  QStringLiteral("-d"),
                  database.database,
                  QStringLiteral("-w"),
+                 // The plan alone: psql's aligned table adds a heading and a
+                 // rule as wide as the longest line, which wraps into noise.
+                 QStringLiteral("-t"),
+                 QStringLiteral("-A"),
                  QStringLiteral("-c"),
                  query};
         env->insert(QStringLiteral("PGCONNECT_TIMEOUT"), QStringLiteral("5"));
@@ -1998,7 +2154,7 @@ void Backend::startSide(QProcess *&slot, const QString &query, const std::functi
     process->start();
 }
 
-void Backend::explain() {
+void Backend::explain(const QString &query) {
     if (m_slots.isEmpty())
         return;
     const QString id = selectedId();
@@ -2012,8 +2168,9 @@ void Backend::explain() {
         return;
     }
     m_explainUnavailable = false;
+    const QString source = query.trimmed().isEmpty() ? m_lastQuery : query.trimmed();
     // Demo, and an explain with nothing to explain, must not start a client.
-    if (m_demo || m_lastQuery.trimmed().isEmpty()) {
+    if (m_demo || source.trimmed().isEmpty()) {
         ++m_explainGeneration;
         stopProcess(m_explainProc);
         if (m_explaining) {
@@ -2022,7 +2179,7 @@ void Backend::explain() {
         }
         return;
     }
-    const QString statement = firstStatement(m_lastQuery);
+    const QString statement = firstStatement(source);
     if (statement.isEmpty()) {
         m_explaining = false;
         emit explainChanged();
@@ -2153,6 +2310,60 @@ void Backend::copyResult(const QString &format) {
         setClipboard(resultCsv());
     else if (format == QLatin1String("json"))
         setClipboard(resultJson());
+}
+
+void Backend::setFilePicker(FilePicker *picker) {
+    if (m_picker == picker)
+        return;
+    if (m_picker)
+        m_picker->disconnect(this);
+    m_picker = picker;
+    if (!m_picker)
+        return;
+    connect(m_picker, &QObject::destroyed, this, [this] { m_picker = nullptr; });
+    connect(m_picker, &FilePicker::saveSelected, this, [this](const QUrl &url) {
+        // The portal already asked. Writing still has to fail closed: a folder
+        // that cannot hold a temp file must not empty the destination.
+        const QString path = url.toLocalFile();
+        if (!url.isLocalFile() || path.isEmpty()) {
+            emit saveFailed();
+            return;
+        }
+        const QString suffix = QFileInfo(path).suffix();
+        const QString body = suffix.compare(QLatin1String("json"), Qt::CaseInsensitive) == 0 ? m_saveJson
+                             : suffix.compare(QLatin1String("csv"), Qt::CaseInsensitive) == 0 ? m_saveCsv
+                             : m_saveFormat == QLatin1String("json")                           ? m_saveJson
+                                                                                               : m_saveCsv;
+        QString ignored;
+        if (!body.isEmpty() && writeResultFile(path, body.toUtf8(), &ignored))
+            emit saved();
+        else
+            emit saveFailed();
+    });
+    connect(m_picker, &FilePicker::failed, this, [this](const QString &, const QString &) { emit saveFailed(); });
+    connect(m_picker, &FilePicker::cancelled, this, [] {});
+}
+
+void Backend::saveResult(const QString &format, const QString &title) {
+    const bool asJson = format.compare(QLatin1String("json"), Qt::CaseInsensitive) == 0;
+    const bool asCsv = format.compare(QLatin1String("csv"), Qt::CaseInsensitive) == 0;
+    if ((!asJson && !asCsv) || (m_columns.isEmpty() && m_rows.isEmpty())) {
+        emit saveFailed();
+        return;
+    }
+    m_saveFormat = asJson ? QStringLiteral("json") : QStringLiteral("csv");
+    m_saveCsv = ended(resultCsv());
+    m_saveJson = ended(resultJson());
+    if ((asJson ? m_saveJson : m_saveCsv).isEmpty()) {
+        emit saveFailed();
+        return;
+    }
+    if (!m_picker)
+        setFilePicker(new PortalFilePicker(this));
+    if (!m_picker)
+        return;
+    m_picker->saveResult(QUrl::fromLocalFile(QDir::homePath() + QLatin1Char('/') + saveFileName(m_openTableName, asJson)),
+                         title);
 }
 
 QString Backend::resultCsv() const {

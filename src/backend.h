@@ -31,6 +31,8 @@ struct Database {
 
 // The window's state: which of the six databases is up, and the last query's
 // rows. Clients run as their own processes. The Docker socket is never opened.
+class FilePicker;
+
 class Backend : public QAbstractListModel {
     Q_OBJECT
     Q_PROPERTY(int selected READ selected WRITE setSelected NOTIFY selectedChanged)
@@ -59,6 +61,9 @@ class Backend : public QAbstractListModel {
     // totalRows stays -1 until a count query reports it. sortAscending matches
     // sortColumns one for one.
     Q_PROPERTY(QString openTableName READ openTableName NOTIFY browseChanged)
+    // The query that loaded the open table, or empty when none is open. The
+    // window shows it only while the user has not typed their own.
+    Q_PROPERTY(QString tableQuery READ tableQuery NOTIFY tableQueryChanged)
     Q_PROPERTY(int page READ page NOTIFY browseChanged)
     Q_PROPERTY(int pageSize READ pageSize CONSTANT)
     Q_PROPERTY(int totalRows READ totalRows NOTIFY browseChanged)
@@ -122,6 +127,7 @@ public:
     bool done() const { return m_done; }
 
     QString openTableName() const { return m_openTableName; }
+    QString tableQuery() const;
     int page() const { return m_page; }
     int pageSize() const { return kPageSize; }
     int totalRows() const { return m_totalRows; }
@@ -136,6 +142,9 @@ public:
 
     Q_INVOKABLE int count() const { return m_slots.size(); }
     Q_INVOKABLE void refresh();
+    // refresh() without blanking the window first, for when it regains focus.
+    Q_INVOKABLE void recheck();
+    Q_INVOKABLE void clearExplain();
     Q_INVOKABLE void run(const QString &query);
     Q_INVOKABLE void cancel();
     Q_INVOKABLE void retranslate();
@@ -143,12 +152,18 @@ public:
     Q_INVOKABLE void setPage(int page);
     Q_INVOKABLE void setFilter(const QString &filter);
     Q_INVOKABLE void toggleSort(const QString &column, bool add);
-    Q_INVOKABLE void explain();
+    // An empty query explains the last one. The window passes the box, so Explain
+    // matches the text on screen rather than a query the user already replaced.
+    Q_INVOKABLE void explain(const QString &query = QString());
     Q_INVOKABLE void copyCell(int row, int column);
     Q_INVOKABLE void copyRow(int row);
     Q_INVOKABLE void copyResult(const QString &format);
+    Q_INVOKABLE void saveResult(const QString &format, const QString &title);
     Q_INVOKABLE QString resultCsv() const;
     Q_INVOKABLE QString resultJson() const;
+
+    // Tests inject a picker so saving never opens the desktop dialog.
+    void setFilePicker(FilePicker *picker);
 
 signals:
     void selectedChanged();
@@ -157,8 +172,11 @@ signals:
     void resultChanged();
     void tablesChanged();
     void browseChanged();
+    void tableQueryChanged();
     void schemaChanged();
     void explainChanged();
+    void saved();
+    void saveFailed();
 
 private:
     enum class Availability { Checking, Missing, Down, Other, Ready };
@@ -200,10 +218,14 @@ private:
     void takeText(const QString &text);
     void takeDelimited(const QString &text);
     void showDemo();
-    void loadCatalog();
+    void loadCatalog(bool keep = false);
+    void select(int index);
+    void pickReady();
+    bool browsing() const;
     void finishCatalog(int generation, int code, QProcess::ExitStatus status);
     const Slot &current() const;
     void resetBrowse();
+    void publishTableQuery();
     void reloadBrowse(bool recount);
     void startCount();
     void startSchema();
@@ -234,11 +256,15 @@ private:
     QTemporaryDir m_scratch;
     bool m_demo = false;
     int m_selected = 0;
+    bool m_userPicked = false;
+    bool m_quiet = false;
     int m_generation = 0;
     QString m_draft;
 
     bool m_running = false;
     bool m_queryOpen = false;
+    // The query in flight is one the user ran, not a page of an open table.
+    bool m_typed = false;
     QProcess *m_process = nullptr;
     QProcess *m_catalog = nullptr;
     QProcess *m_countProc = nullptr;
@@ -272,6 +298,7 @@ private:
     bool m_done = false;
 
     QString m_openTableName;
+    QString m_publishedTableQuery;
     int m_page = 0;
     int m_totalRows = -1;
     QString m_filter;
@@ -286,4 +313,10 @@ private:
     // replace it without starting a client.
     bool m_explainUnavailable = false;
     QString m_lastQuery;
+    FilePicker *m_picker = nullptr;
+    // Snapshotted when the dialog opens, so a later query cannot change the
+    // file the user already asked to save. The suffix they confirm picks which.
+    QString m_saveCsv;
+    QString m_saveJson;
+    QString m_saveFormat;
 };

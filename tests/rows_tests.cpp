@@ -1,7 +1,10 @@
 #include <QClipboard>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QGuiApplication>
+#include <QSignalSpy>
+#include <QUrl>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -19,6 +22,8 @@
 #include <QtTest>
 
 #include "backend.h"
+#include "filepicker.h"
+#include "resultwriter.h"
 #include "theme.h"
 #include "translator.h"
 
@@ -291,6 +296,39 @@ QMap<QString, bool> translatables(const QString &folder, QStringList *problems) 
     return found;
 }
 
+// The desktop dialog, without the desktop. A forgotten chosen path fails
+// instead of writing into the home directory the real dialog would suggest.
+class FakePicker : public FilePicker {
+public:
+    explicit FakePicker(QObject *parent = nullptr) : FilePicker(parent) {}
+
+    void saveResult(const QUrl &suggestedUrl, const QString &dialogTitle) override {
+        suggested = suggestedUrl;
+        title = dialogTitle;
+        ++opens;
+        if (fail) {
+            emit failed(QString::fromUtf8(unavailable), QString());
+            return;
+        }
+        if (cancel) {
+            emit cancelled();
+            return;
+        }
+        if (!chosen.isValid()) {
+            emit failed(QStringLiteral("test"), QString());
+            return;
+        }
+        emit saveSelected(chosen);
+    }
+
+    QUrl suggested;
+    QUrl chosen;
+    QString title;
+    int opens = 0;
+    bool fail = false;
+    bool cancel = false;
+};
+
 } // namespace
 
 class RowsTests : public QObject {
@@ -366,7 +404,15 @@ private slots:
         QTRY_COMPARE(role(backend, 1, Backend::StatusRole), QString("ready"));
         QTRY_COMPARE(role(backend, 0, Backend::StatusRole), QString("other"));
         QVERIFY(role(backend, 0, Backend::DetailRole).contains("MariaDB"));
-        QVERIFY(!backend.selectedReady());
+        // Nobody chose MySQL, so the window opens on the one that answered.
+        QTRY_COMPARE(backend.selected(), 1);
+        QVERIFY(backend.selectedReady());
+        // Once the user picks, a recheck leaves the choice alone.
+        backend.setSelected(0);
+        backend.recheck();
+        QTRY_COMPARE(role(backend, 0, Backend::StatusRole), QString("other"));
+        QTest::qWait(600);
+        QCOMPARE(backend.selected(), 0);
     }
 
     void runParsesCsvWithoutAShell() {
@@ -516,6 +562,35 @@ private slots:
         QTRY_COMPARE(backend.tables(), QStringList({"films", "actors"}));
         QCOMPARE(backend.previewQuery("films"), QString("SELECT * FROM \"films\" LIMIT 100"));
         QCOMPARE(backend.previewQuery("fi;lms"), QString("SELECT * FROM \"films\" LIMIT 100"));
+    }
+
+    void tableQueryIsWhatTheTableLoaded() {
+        // The box shows this string. It has to be the quoted browse query, not
+        // previewQuery(), which would strip the quote and make the DROP runnable.
+        QTemporaryDir dir;
+        script(dir.path(), "psql", "printf 'title\\n'\n");
+        script(dir.path(), "redis-cli", "printf 'PONG\\n'\n");
+        QTcpServer postgres;
+        QVERIFY(postgres.listen(QHostAddress::LocalHost));
+        const QString name = QStringLiteral("films\"; DROP TABLE films;--");
+        const QString quoted = QStringLiteral("SELECT * FROM \"films\"\"; DROP TABLE films;--\" LIMIT 100 OFFSET 0");
+        Backend backend({database("postgres", postgres.serverPort(), {"psql"}, "postgresql-libs")}, dir.path());
+        QTRY_VERIFY(backend.selectedReady());
+        QCOMPARE(backend.tableQuery(), QString());
+        backend.openTable(name);
+        QCOMPARE(backend.tableQuery(), quoted);
+        backend.setPage(1);
+        QCOMPARE(backend.tableQuery(), QStringLiteral("SELECT * FROM \"films\"\"; DROP TABLE films;--\" LIMIT 100 OFFSET 100"));
+        backend.toggleSort("year", false);
+        QCOMPARE(backend.tableQuery(),
+                 QStringLiteral("SELECT * FROM \"films\"\"; DROP TABLE films;--\" ORDER BY \"year\" ASC LIMIT 100 OFFSET 100"));
+
+        QTcpServer redis;
+        QVERIFY(redis.listen(QHostAddress::LocalHost));
+        Backend keys({database("redis", redis.serverPort(), {"redis-cli"}, "valkey")}, dir.path());
+        QTRY_VERIFY(keys.selectedReady());
+        keys.openTable("films");
+        QCOMPARE(keys.tableQuery(), QString("GET films"));
     }
 
     void emptyQueryIsRefused() {
@@ -813,6 +888,52 @@ private slots:
         QCoreApplication::removeTranslator(&translator);
     }
 
+    void emptyBoxShowsTheTableQuery() {
+        QTemporaryDir dir;
+        script(dir.path(), "psql", "printf 'title\\nRashomon\\n'\n");
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        Backend backend({database("postgres", server.serverPort(), {"psql"}, "postgresql-libs")}, dir.path());
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        auto *query = item(window->contentItem(), "query");
+        QVERIFY(query);
+        QTRY_VERIFY(backend.selectedReady());
+        QCOMPARE(query->property("text").toString(), QString());
+
+        const QString films = QStringLiteral("SELECT * FROM \"films\" LIMIT 100 OFFSET 0");
+        backend.openTable("films");
+        QCOMPARE(backend.tableQuery(), films);
+        QCOMPARE(query->property("text").toString(), films);
+
+        query->setProperty("text", QString("SELECT 1"));
+        backend.openTable("actors");
+        QCOMPARE(backend.tableQuery(), QString("SELECT * FROM \"actors\" LIMIT 100 OFFSET 0"));
+        QCOMPARE(query->property("text").toString(), QString("SELECT 1"));
+
+        query->setProperty("text", QString());
+        backend.setPage(1);
+        QCOMPARE(query->property("text").toString(), QString("SELECT * FROM \"actors\" LIMIT 100 OFFSET 100"));
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
+
     void quotedIdentifierCannotRunSql() {
         // films"; DROP TABLE films;-- has to be one quoted identifier. A shell,
         // or a second statement, would make the DROP executable.
@@ -922,7 +1043,7 @@ private slots:
                       "case \"$query\" in\n"
                       "  *information_schema.columns*)\n"
                       "    sleep 0.3\n"
-                      "    printf 'title<|>text<|>YES\\ndirector<|>text<|>NO\\nyear<|>integer<|>NO\\n' ;;\n"
+                      "    printf 'title<|>text<|>YES\\ndirector<|>text<|>NO\\nyear<|>integer<|>NO\\nextra<|>jsonb<|>YES\\n' ;;\n"
                       "  *pg_catalog.pg_index*)\n"
                       "    printf 'films_pkey<|>1<|>title\\nfilms_year<|>0<|>year\\nfilms_year<|>0<|>director\\n' ;;\n"
                       "  *pg_catalog.pg_constraint*)\n"
@@ -938,16 +1059,18 @@ private slots:
         QVERIFY(server.listen(QHostAddress::LocalHost));
         Backend backend({database("postgres", server.serverPort(), {"psql"}, "postgresql-libs")}, dir.path());
         QTRY_VERIFY(backend.selectedReady());
-        backend.setFilter(QStringLiteral("100%_!'"));
+        // The filter is typed before the column types have arrived.
         backend.openTable("films");
+        backend.setFilter(QStringLiteral("100%_!'"));
         const QString plain = QStringLiteral("SELECT * FROM \"films\" LIMIT 100 OFFSET 0");
         const QString filtered = QStringLiteral(
             "SELECT * FROM \"films\" WHERE (\"title\" ILIKE '%100!%!_!!''%' ESCAPE '!' OR \"director\" ILIKE "
-            "'%100!%!_!!''%' ESCAPE '!') LIMIT 100 OFFSET 0");
+            "'%100!%!_!!''%' ESCAPE '!' OR CAST(\"extra\" AS text) ILIKE '%100!%!_!!''%' ESCAPE '!') "
+            "LIMIT 100 OFFSET 0");
         QVERIFY2(waitForQuery(log, plain).isEmpty(), qPrintable(waitForQuery(log, plain)));
         QVERIFY2(waitForQuery(log, filtered).isEmpty(), qPrintable(waitForQuery(log, filtered)));
         QTRY_COMPARE(backend.columns(), QStringList({"title", "year"}));
-        QTRY_COMPARE(backend.schemaColumns().size(), 3);
+        QTRY_COMPARE(backend.schemaColumns().size(), 4);
         QCOMPARE(backend.schemaColumns().at(0).toMap().value("name").toString(), QString("title"));
         QCOMPARE(backend.schemaColumns().at(0).toMap().value("type").toString(), QString("text"));
         QCOMPARE(backend.schemaColumns().at(0).toMap().value("nullable").toBool(), true);
@@ -985,8 +1108,8 @@ private slots:
         QVERIFY(mysql.listen(QHostAddress::LocalHost));
         Backend my({database("mysql", mysql.serverPort(), {"mysql"}, "mariadb-clients")}, dir.path());
         QTRY_VERIFY(my.selectedReady());
-        my.setFilter(QStringLiteral("100%_!'"));
         my.openTable("films");
+        my.setFilter(QStringLiteral("100%_!'"));
         const QString mysqlFiltered = QStringLiteral(
             "SELECT * FROM `films` WHERE (`title` LIKE '%100!%!_!!''%' ESCAPE '!') LIMIT 100 OFFSET 0");
         QVERIFY2(waitForQuery(myLog, mysqlFiltered).isEmpty(), qPrintable(waitForQuery(myLog, mysqlFiltered)));
@@ -1133,6 +1256,127 @@ private slots:
         QCOMPARE(clipboard->text(), backend.resultJson());
     }
 
+    void saveAsksThenWritesWithoutTruncating() {
+        QTemporaryDir files;
+        QVERIFY(files.isValid());
+        const QString kept = files.filePath("kept.csv");
+        QVERIFY(write(kept, "keep\n"));
+        QString error;
+        QVERIFY(QFile::setPermissions(files.path(), QFileDevice::ReadOwner | QFileDevice::ExeOwner));
+        QVERIFY(!writeResultFile(kept, "new\n", &error));
+        QVERIFY(!error.isEmpty());
+        QVERIFY(QFile::setPermissions(files.path(),
+                                      QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+        {
+            QFile file(kept);
+            QVERIFY(file.open(QIODevice::ReadOnly));
+            QCOMPARE(file.readAll(), QByteArray("keep\n"));
+        }
+        QVERIFY(writeResultFile(kept, "new\n", &error));
+        {
+            QFile file(kept);
+            QVERIFY(file.open(QIODevice::ReadOnly));
+            QCOMPARE(file.readAll(), QByteArray("new\n"));
+        }
+
+        QTemporaryDir dir;
+        script(dir.path(), "psql", "printf '%s\\n' 'name,note' 'plain,ok'\n");
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        Backend backend({database("postgres", server.serverPort(), {"psql"}, "postgresql-libs")}, dir.path());
+        FakePicker picker;
+        backend.setFilePicker(&picker);
+        QSignalSpy saved(&backend, &Backend::saved);
+        QSignalSpy failed(&backend, &Backend::saveFailed);
+        QTRY_VERIFY(backend.selectedReady());
+
+        backend.saveResult("csv", "Save CSV");
+        QCOMPARE(picker.opens, 0);
+        QCOMPARE(failed.count(), 1);
+        backend.saveResult("xml", "nope");
+        QCOMPARE(picker.opens, 0);
+        QCOMPARE(failed.count(), 2);
+
+        backend.run("SELECT 1");
+        QTRY_COMPARE(backend.columns(), QStringList({"name", "note"}));
+        const QString csvBody = backend.resultCsv() + QLatin1Char('\n');
+        const QString jsonBody = backend.resultJson() + QLatin1Char('\n');
+
+        picker.cancel = true;
+        backend.saveResult("csv", "Save CSV");
+        QCOMPARE(picker.opens, 1);
+        QCOMPARE(picker.title, QString("Save CSV"));
+        QCOMPARE(QFileInfo(picker.suggested.toLocalFile()).fileName(), QString("result.csv"));
+        QCOMPARE(QFileInfo(picker.suggested.toLocalFile()).absolutePath(), QDir::homePath());
+        QCOMPARE(saved.count(), 0);
+        QCOMPARE(failed.count(), 2);
+
+        picker.cancel = false;
+        picker.fail = true;
+        backend.saveResult("json", "Save JSON");
+        QCOMPARE(picker.opens, 2);
+        QCOMPARE(QFileInfo(picker.suggested.toLocalFile()).fileName(), QString("result.json"));
+        QCOMPARE(failed.count(), 3);
+        QCOMPARE(saved.count(), 0);
+
+        picker.fail = false;
+        const QString csvPath = files.filePath("out.csv");
+        picker.chosen = QUrl::fromLocalFile(csvPath);
+        backend.saveResult("csv", "Save CSV");
+        QCOMPARE(saved.count(), 1);
+        {
+            QFile file(csvPath);
+            QVERIFY(file.open(QIODevice::ReadOnly));
+            QCOMPARE(QString::fromUtf8(file.readAll()), csvBody);
+        }
+
+        // The button asked for CSV. The name they confirmed says JSON, so the
+        // file is the JSON snapshot, not whatever the table shows now.
+        const QString jsonPath = files.filePath("out.json");
+        picker.chosen = QUrl::fromLocalFile(jsonPath);
+        backend.saveResult("csv", "Save CSV");
+        QCOMPARE(saved.count(), 2);
+        {
+            QFile file(jsonPath);
+            QVERIFY(file.open(QIODevice::ReadOnly));
+            QCOMPARE(QString::fromUtf8(file.readAll()), jsonBody);
+        }
+
+        picker.chosen = QUrl("http://example.com/films.csv");
+        backend.saveResult("csv", "Save CSV");
+        QCOMPARE(saved.count(), 2);
+        QCOMPARE(failed.count(), 4);
+
+        const QString locked = files.filePath("locked.csv");
+        QVERIFY(write(locked, "keep\n"));
+        QVERIFY(QFile::setPermissions(files.path(), QFileDevice::ReadOwner | QFileDevice::ExeOwner));
+        picker.chosen = QUrl::fromLocalFile(locked);
+        backend.saveResult("csv", "Save CSV");
+        QVERIFY(QFile::setPermissions(files.path(),
+                                      QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+        QCOMPARE(failed.count(), 5);
+        QCOMPARE(saved.count(), 2);
+        {
+            QFile file(locked);
+            QVERIFY(file.open(QIODevice::ReadOnly));
+            QCOMPARE(file.readAll(), QByteArray("keep\n"));
+        }
+
+        backend.openTable("films\"; DROP TABLE films;--");
+        QTRY_VERIFY(!backend.columns().isEmpty());
+        picker.cancel = true;
+        backend.saveResult("csv", "Save CSV");
+        QCOMPARE(QFileInfo(picker.suggested.toLocalFile()).fileName(), QString("filmsDROPTABLEfilms--.csv"));
+        QCOMPARE(QFileInfo(picker.suggested.toLocalFile()).absolutePath(), QDir::homePath());
+        QVERIFY(!picker.suggested.toLocalFile().contains("DROP TABLE"));
+
+        backend.openTable("../secret");
+        QTRY_VERIFY(backend.openTableName() == QString("../secret") && !backend.columns().isEmpty());
+        backend.saveResult("json", "Save JSON");
+        QCOMPARE(QFileInfo(picker.suggested.toLocalFile()).fileName(), QString("secret.json"));
+        QCOMPARE(QFileInfo(picker.suggested.toLocalFile()).absolutePath(), QDir::homePath());
+    }
+
     void mssqlBrowseParsesDelimitedRows() {
         QTemporaryDir dir;
         const QString sep(QChar(0x1f));
@@ -1173,28 +1417,207 @@ private slots:
         QCOMPARE(QString::fromUtf8(in.readAll()), QString("GET films\n"));
     }
 
+    void typedQueryIsNotTheOpenTable() {
+        QTemporaryDir dir;
+        script(dir.path(), "psql",
+               "case \"$*\" in\n"
+               "  *EXPLAIN*) printf 'Seq Scan on films\\n' ;;\n"
+               "  *) printf 'title\\nRashomon\\n' ;;\n"
+               "esac\n");
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        Backend backend({database("postgres", server.serverPort(), {"psql"}, "postgresql-libs")}, dir.path());
+        QTRY_VERIFY(backend.selectedReady());
+
+        // With no table open there is no query for a sort or a filter to rewrite.
+        backend.toggleSort("title", false);
+        backend.setFilter("rash");
+        QVERIFY(backend.sortColumns().isEmpty());
+        QCOMPARE(backend.filter(), QString());
+
+        backend.openTable("films");
+        QTRY_VERIFY(!backend.running());
+        backend.toggleSort("title", false);
+        QCOMPARE(backend.sortColumns(), QStringList({"title"}));
+        QTRY_VERIFY(!backend.running());
+
+        // Running the table's own query again keeps it open.
+        backend.run(backend.tableQuery());
+        QCOMPARE(backend.openTableName(), QString("films"));
+        QTRY_VERIFY(!backend.running());
+
+        backend.explain("SELECT 1");
+        QTRY_VERIFY(backend.explainText().contains("Seq Scan"));
+
+        // The user's own query closes the table, with its sort and its pager,
+        // and the plan of the query before it goes too.
+        backend.run("SELECT title FROM films WHERE year < 1960");
+        QCOMPARE(backend.openTableName(), QString());
+        QCOMPARE(backend.tableQuery(), QString());
+        QVERIFY(backend.sortColumns().isEmpty());
+        QCOMPARE(backend.explainText(), QString());
+        QTRY_COMPARE(backend.rows().size(), 1);
+    }
+
+    void recheckKeepsWhatIsOnScreen() {
+        QTemporaryDir dir;
+        script(dir.path(), "psql", "printf 'films\\n'\n");
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        Backend backend({database("postgres", server.serverPort(), {"psql"}, "postgresql-libs")}, dir.path());
+        QTRY_VERIFY(backend.selectedReady());
+        QTRY_COMPARE(backend.tables(), QStringList({"films"}));
+
+        // Coming back to the window asks again, and nothing blinks: the
+        // database stays ready and its tables stay listed while it does.
+        QSignalSpy info(&backend, &Backend::selectionInfoChanged);
+        QSignalSpy tables(&backend, &Backend::tablesChanged);
+        backend.recheck();
+        QVERIFY(backend.selectedReady());
+        QCOMPARE(backend.tables(), QStringList({"films"}));
+        QTest::qWait(700);
+        QVERIFY(backend.selectedReady());
+        QCOMPARE(info.count(), 0);
+        QCOMPARE(tables.count(), 0);
+
+        // And it still notices a database that has stopped.
+        server.close();
+        backend.recheck();
+        QTRY_VERIFY(!backend.selectedReady());
+        QTRY_VERIFY(backend.tables().isEmpty());
+    }
+
+    void mouseSortsPicksAndScrollsAWideTable() {
+        // Fourteen long columns: wider than any window, so the grid must scroll.
+        QStringList names;
+        QStringList schema;
+        for (int i = 1; i <= 14; ++i) {
+            names << QString("c%1").arg(i, 2, 10, QChar('0'));
+            schema << names.last() + "<|>text<|>NO";
+        }
+        QStringList csv{names.join(',')};
+        for (int r = 1; r <= 3; ++r) {
+            QStringList cells;
+            for (int i = 1; i <= 14; ++i)
+                cells << QString("row %1 value number %2 padded").arg(r).arg(i);
+            csv << cells.join(',');
+        }
+        QTemporaryDir dir;
+        script(dir.path(), "psql",
+               "case \"$*\" in\n"
+               "  *information_schema.columns*) printf '" + schema.join("\\n") + "\\n' ;;\n"
+               "  *pg_catalog.pg_index*|*pg_catalog.pg_constraint*) ;;\n"
+               "  *'COUNT(*)'*) printf '3\\n' ;;\n"
+               "  *pg_catalog.pg_class*) printf 'wide\\n' ;;\n"
+               "  *) printf '" + csv.join("\\n") + "\\n' ;;\n"
+               "esac\n");
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        Backend backend({database("postgres", server.serverPort(), {"psql"}, "postgresql-libs")}, dir.path());
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        QTRY_COMPARE(backend.tables(), QStringList({"wide"}));
+        const auto click = [&](QQuickItem *target, Qt::KeyboardModifiers modifiers = Qt::NoModifier) {
+            const QPointF middle = target->mapToScene(QPointF(qMin(target->width() / 2, 40.0), target->height() / 2));
+            QTest::mouseClick(window, Qt::LeftButton, modifiers, middle.toPoint());
+        };
+
+        // A click on its name in the side list opens the table.
+        QQuickItem *tables = item(window->contentItem(), "tables");
+        QVERIFY(tables);
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, tables->mapToScene(QPointF(30, 12)).toPoint());
+        QTRY_COMPARE(backend.openTableName(), QString("wide"));
+        QTRY_COMPARE(backend.rows().size(), 3);
+        QTRY_COMPARE(backend.schemaColumns().size(), 14);
+        QTRY_VERIFY(!backend.running());
+
+        // The grid is wider than what shows it, and scrolling brings the last
+        // column, which started off the edge, into view.
+        QQuickItem *grid = item(window->contentItem(), "grid");
+        QVERIFY(grid);
+        QTRY_VERIFY(grid->property("contentWidth").toReal() > grid->width() * 2);
+        QQuickItem *last = item(window->contentItem(), "column-c14");
+        QVERIFY(last);
+        QTRY_VERIFY(last->mapToItem(grid, QPointF(0, 0)).x() > grid->width());
+        grid->setProperty("contentX", grid->property("contentWidth").toReal() - grid->width());
+        QTRY_VERIFY(last->mapToItem(grid, QPointF(last->width(), 0)).x() <= grid->width() + 1);
+        grid->setProperty("contentX", 0);
+
+        // A click on a column sorts by it, a second turns it around, and
+        // Shift adds a column to the sort.
+        QQuickItem *first = item(window->contentItem(), "column-c01");
+        QVERIFY(first);
+        click(first);
+        QTRY_COMPARE(backend.sortColumns(), QStringList({"c01"}));
+        QCOMPARE(backend.sortAscending().value(0).toBool(), true);
+        QVERIFY(backend.tableQuery().contains("ORDER BY \"c01\" ASC"));
+        QTRY_VERIFY(!backend.running());
+        first = item(window->contentItem(), "column-c01");
+        click(first);
+        QTRY_COMPARE(backend.sortAscending().value(0).toBool(), false);
+        QTRY_VERIFY(!backend.running());
+        click(item(window->contentItem(), "column-c02"), Qt::ShiftModifier);
+        QTRY_COMPARE(backend.sortColumns(), QStringList({"c01", "c02"}));
+        QVERIFY(backend.tableQuery().contains("ORDER BY \"c01\" DESC, \"c02\" ASC"));
+        QTRY_VERIFY(!backend.running());
+        QTRY_COMPARE(backend.rows().size(), 3);
+
+        // A click on a row opens it field by field, and Ctrl+Shift+C copies it.
+        QQuickItem *inspector = item(window->contentItem(), "inspector");
+        QVERIFY(inspector);
+        QVERIFY(!inspector->isVisible());
+        QTRY_VERIFY(item(window->contentItem(), "row-1"));
+        click(item(window->contentItem(), "row-1"));
+        QTRY_COMPARE(window->property("pickedRow").toInt(), 1);
+        QTRY_VERIFY(inspector->isVisible());
+        QVERIFY(shows(inspector, "row 2 value number 14 padded"));
+        QTest::keyClick(window, Qt::Key_C, Qt::ControlModifier | Qt::ShiftModifier);
+        QTRY_VERIFY(QGuiApplication::clipboard()->text().startsWith("row 2 value number 1 padded,"));
+        click(item(window->contentItem(), "row-1"));
+        QTRY_VERIFY(!inspector->isVisible());
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
+
     void demoOpenTableDoesNotStartAClient() {
         struct Guard {
             Guard() { qputenv("ROWS_DEMO", "1"); }
             ~Guard() { qunsetenv("ROWS_DEMO"); }
         } guard;
         Backend backend;
-        QCOMPARE(backend.rows().size(), 3);
-        QCOMPARE(backend.columns(), QStringList({"title", "year", "director"}));
+        QCOMPARE(backend.rows().size(), 12);
+        QCOMPARE(backend.columns(), QStringList({"id", "title", "year", "director", "minutes"}));
         backend.openTable(QStringLiteral("films\"; DROP TABLE films;--"));
         QCOMPARE(backend.openTableName(), QString("films\"; DROP TABLE films;--"));
-        QCOMPARE(backend.rows().size(), 3);
+        QCOMPARE(backend.rows().size(), 12);
         backend.setFilter("reed");
         backend.setPage(4);
         backend.toggleSort("title", false);
         backend.explain();
         QTest::qWait(250);
-        QCOMPARE(backend.rows().size(), 3);
-        QCOMPARE(backend.columns(), QStringList({"title", "year", "director"}));
+        QCOMPARE(backend.rows().size(), 12);
+        QCOMPARE(backend.columns(), QStringList({"id", "title", "year", "director", "minutes"}));
         QVERIFY(!backend.running());
         QVERIFY(!backend.explaining());
         QCOMPARE(backend.error(), QString());
-        backend.copyCell(0, 0);
+        backend.copyCell(0, 1);
         QCOMPARE(QGuiApplication::clipboard()->text(), QString("The Third Man"));
     }
 };

@@ -96,12 +96,10 @@ void PortalFilePicker::saveResult(const QUrl &suggested, const QString &title) {
     options.insert(QStringLiteral("modal"), true);
     options.insert(QStringLiteral("current_folder"), portalPathBytes(target.absolutePath()));
     options.insert(QStringLiteral("current_name"), target.fileName());
-    const PortalFileFilter chosen = json ? globFilter(QStringLiteral("JSON"), QStringLiteral("*.json"))
-                                         : globFilter(QStringLiteral("CSV"), QStringLiteral("*.csv"));
-    const PortalFileFilters filters{chosen, globFilter(QStringLiteral("JSON"), QStringLiteral("*.json")),
-                                    globFilter(QStringLiteral("CSV"), QStringLiteral("*.csv"))};
-    options.insert(QStringLiteral("filters"), QVariant::fromValue(filters));
-    options.insert(QStringLiteral("current_filter"), QVariant::fromValue(chosen));
+    const PortalFileFilter csv = globFilter(QStringLiteral("CSV"), QStringLiteral("*.csv"));
+    const PortalFileFilter jsonFilter = globFilter(QStringLiteral("JSON"), QStringLiteral("*.json"));
+    options.insert(QStringLiteral("filters"), QVariant::fromValue(PortalFileFilters{csv, jsonFilter}));
+    options.insert(QStringLiteral("current_filter"), QVariant::fromValue(json ? jsonFilter : csv));
     requestSave(title, options);
 }
 
